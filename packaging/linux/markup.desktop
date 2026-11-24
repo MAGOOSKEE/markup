@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Markup
+GenericName=Markdown Editor
+Comment=Edit Markdown on a formatted page
+Exec=markup %f
+Icon=markup
+Terminal=false
+Categories=Office;WordProcessor;TextEditor;
+MimeType=text/markdown;text/x-markdown;
+StartupWMClass=markup

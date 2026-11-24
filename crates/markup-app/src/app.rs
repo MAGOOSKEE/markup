@@ -859,10 +859,12 @@ impl App {
         let size = self.settings.size * 0.9 * self.settings.zoom;
         let width = (820.0 * self.settings.zoom).min(ui.available_width() - 24.0);
         let pal = theme::palette(self.settings.dark);
-        ui.vertical_centered(|ui| {
-            ui.add_space(16.0);
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            ui.add_space((ui.available_width() - width) / 2.0);
             let stroke = Stroke::new(1.0, pal.page_edge);
             Frame::new().fill(pal.page).stroke(stroke).inner_margin(Margin::same(28)).show(ui, |ui| {
+                ui.set_width(width - 56.0);
                 let edit = egui::TextEdit::multiline(&mut self.source.text)
                     .font(FontId::monospace(size))
                     .frame(Frame::NONE)
@@ -874,8 +876,8 @@ impl App {
                     self.source.revision = s.editor.revision;
                 }
             });
-            ui.add_space(24.0);
         });
+        ui.add_space(24.0);
     }
 
     fn page(&mut self, ui: &mut Ui) {
