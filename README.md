@@ -1,54 +1,128 @@
+<div align="center">
+
+<img src="assets/icons/app.svg" width="112" alt="Markup icon">
+
 # Markup
 
-A lightweight, graphical Markdown editor written in Rust. You edit a formatted page, as in a word processor, and the file on disk stays plain Markdown.
+**Write Markdown the way you write a document.**
+
+A small, fast, native editor that shows you a finished page while your file stays plain Markdown.
+
+[![Build](https://github.com/MAGOOSKEE/markup/actions/workflows/build.yml/badge.svg)](https://github.com/MAGOOSKEE/markup/actions/workflows/build.yml)
+![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0e62dd)
+![Rust](https://img.shields.io/badge/made%20with-Rust-003959)
+[![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-054a90)](LICENSE.md)
+
+[Download](#download) · [Features](#features) · [AI access](#ai-access) · [Build it yourself](#build-it-yourself)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/markup-dark.jpg">
+  <img src="docs/markup-light.jpg" width="900" alt="Markup showing a formatted journal with a task list, a quote and a table">
+</picture>
+
+</div>
+
+## Why Markup
+
+| | |
+| :-- | :-- |
+| **You see the page** | Headings, tables, tasks and pictures look finished while you type. Markers stay out of sight. |
+| **Your file is safe** | Anything you do not edit is written back byte for byte, so your diffs stay small. |
+| **It stays small** | A native program with no browser engine, no account and nothing running in the background. |
+| **It is ready for AI** | An optional MCP server lets your assistant work in the open document, one undo step at a time. |
+
+## Download
+
+Get the latest version from the [releases page](https://github.com/MAGOOSKEE/markup/releases/latest).
+
+| Platform | File | To install |
+| :-- | :-- | :-- |
+| **macOS** 11 or later, Intel and Apple silicon | `macos-universal.dmg` | Open it and drag Markup to Applications |
+| **Windows** 10 or later, 64-bit | `windows-x86_64.zip` | Unzip it anywhere and open `markup.exe` |
+| **Linux**, 64-bit | `linux-x86_64.tar.gz` | Unpack it and run `./install.sh` |
+
+> [!NOTE]
+> Releases are not signed by Apple or Microsoft yet, so the first launch shows a warning.
+> On macOS, allow it under **System Settings, Privacy & Security, Open Anyway**.
+> On Windows, choose **More info**, then **Run anyway**.
 
 ## Features
 
+### Writing
+
 * Headings, bold, italic, strikethrough, inline code and links
-* Bulleted, numbered and task lists, quotes, code blocks, tables, images and horizontal lines
-* Markdown shortcuts that format as you type, such as `## ` or `**bold**`
-* Markdown source view, and an option to reveal Markdown on hover
-* Outline, find and replace, undo and redo, zoom, light and dark themes
-* Lexend by default, with any installed font available for the page
+* Bulleted, numbered and task lists, with nesting
+* Tables with row, column and alignment controls
+* Quotes, code blocks, pictures and horizontal lines
+* Markdown typed by hand turns into formatting, so `## ` makes a heading and `**bold**` makes **bold**
+
+### Working
+
+* Outline, find and replace, undo and redo, zoom and word count
+* A Markdown source view, and an option to reveal markers on hover
+* Light and dark themes
+* Lexend by default, or any font on your computer
 * HTML export
-* AI access through the Model Context Protocol
 
-## How files are kept safe
+<details>
+<summary><b>Keyboard shortcuts</b></summary>
 
-The parts of a file you do not edit are written back byte for byte. Markdown the editor does not model, such as raw HTML blocks and footnote definitions, is shown as raw text and kept as it is. Saving writes a new file and then replaces the old one, and warns you if another program changed it first.
+<br>
 
-## Building
+Use <kbd>⌘</kbd> on macOS and <kbd>Ctrl</kbd> on Windows and Linux.
 
-Install Rust, then build with Cargo:
+| Action | Keys |
+| :-- | :-- |
+| Bold, italic, inline code | <kbd>B</kbd> <kbd>I</kbd> <kbd>E</kbd> |
+| Strikethrough | <kbd>Shift</kbd> <kbd>X</kbd> |
+| Link | <kbd>K</kbd> |
+| Paragraph, headings 1 to 6 | <kbd>0</kbd>, <kbd>1</kbd> to <kbd>6</kbd> |
+| Numbered, bulleted, task list | <kbd>Shift</kbd> <kbd>7</kbd> <kbd>8</kbd> <kbd>9</kbd> |
+| Quote, code block | <kbd>Shift</kbd> <kbd>Q</kbd>, <kbd>Shift</kbd> <kbd>K</kbd> |
+| Find and replace | <kbd>F</kbd> |
+| Markdown source | <kbd>/</kbd> |
+| Outline | <kbd>Shift</kbd> <kbd>O</kbd> |
+
+</details>
+
+## Your files
+
+Markup reads a file into pieces and remembers the original text of each one. Pieces you leave alone are saved exactly as they were. Markdown that Markup does not model, such as raw HTML blocks and footnote definitions, appears as raw text and is kept as it is.
+
+Saving writes a new file and then swaps it in, so a failure never leaves you with half a document. If another program changed the file first, Markup asks before replacing it.
+
+## AI access
+
+AI access is **off until you turn it on** in the AI menu, which also shows the configuration to paste into your assistant.
+
+| Tools | Purpose |
+| :-- | :-- |
+| `get_document` `get_outline` `get_selection` `find_text` | Read the open document |
+| `insert_blocks` `replace_blocks` `delete_blocks` `replace_text` | Edit it |
+| `undo` `save_document` | Undo a change, or save to the existing file |
+
+* Every edit is one undo step.
+* Every edit names the revision it was based on, so an assistant cannot overwrite changes it has not seen.
+* The channel listens on this computer only, and needs a token stored with your settings.
+
+## Build it yourself
+
+Install [Rust](https://rustup.rs), then:
 
 ```sh
 cargo build -r
 ```
 
-This produces `markup`, the editor, and `markup-mcp`, the MCP server. On macOS, `scripts/bundle-macos.sh` builds `Markup.app`. Place an icon at `packaging/macos/Markup.icns` to include it.
-
-Linux also needs the development packages for X11 or Wayland and OpenGL.
-
-## AI access
-
-AI access is off until you turn it on in the AI menu, which also shows the configuration for your assistant. While it is on, `markup-mcp` can read and edit the open document:
-
-| Tool | Purpose |
-| --- | --- |
-| `get_document`, `get_outline`, `get_selection`, `find_text` | Read |
-| `insert_blocks`, `replace_blocks`, `delete_blocks`, `replace_text` | Edit |
-| `undo`, `save_document` | Undo a change, or save to the existing file |
-
-Each edit must name the revision it was based on, so an assistant cannot overwrite changes it has not seen. Each edit is one undo step. The channel listens on the loopback interface only, and needs a token that only your user account can read.
-
-## Layout
+This makes `markup`, the editor, and `markup-mcp`, the MCP server. On macOS, `scripts/bundle-macos.sh` makes `Markup.app`. Linux also needs the development packages for Wayland, xkbcommon and OpenGL.
 
 | Crate | Purpose |
-| --- | --- |
-| `markup-core` | Document model, Markdown reader and writer, editing commands. No GUI. |
-| `markup-app` | The editor window, built on egui |
-| `markup-mcp` | The MCP server |
+| :-- | :-- |
+| [`markup-core`](crates/markup-core) | Document model, Markdown reader and writer, editing commands. No GUI. |
+| [`markup-app`](crates/markup-app) | The editor window, built on [egui](https://github.com/emilk/egui) |
+| [`markup-mcp`](crates/markup-mcp) | The MCP server, built on [rmcp](https://github.com/modelcontextprotocol/rust-sdk) |
 
 ## License
 
-[PolyForm Noncommercial License 1.0.0](LICENSE.md). Lexend is used under the SIL Open Font License and Material Icons under the Apache License 2.0. Both texts are in `licenses`.
+Markup is free for noncommercial use under the [PolyForm Noncommercial License 1.0.0](LICENSE.md).
+
+[Lexend](https://github.com/googlefonts/lexend) is used under the SIL Open Font License, and [Material Icons](https://github.com/google/material-design-icons) under the Apache License 2.0. Both texts are in [`licenses`](licenses).
