@@ -1,0 +1,37 @@
+//! Code points from Google's Material Icons Outlined font.
+
+pub const NEW: &str = "\u{e89c}";
+pub const OPEN: &str = "\u{e2c8}";
+pub const SAVE: &str = "\u{e161}";
+pub const UNDO: &str = "\u{e166}";
+pub const REDO: &str = "\u{e15a}";
+pub const BOLD: &str = "\u{e238}";
+pub const ITALIC: &str = "\u{e23f}";
+pub const STRIKE: &str = "\u{e246}";
+pub const CODE: &str = "\u{e86f}";
+pub const LINK: &str = "\u{e157}";
+pub const CLEAR: &str = "\u{e239}";
+pub const BULLETS: &str = "\u{e241}";
+pub const NUMBERS: &str = "\u{e242}";
+pub const TASKS: &str = "\u{e6b1}";
+pub const OUTDENT: &str = "\u{e23d}";
+pub const INDENT: &str = "\u{e23e}";
+pub const QUOTE: &str = "\u{e244}";
+pub const CODE_BLOCK: &str = "\u{ead3}";
+pub const RULE: &str = "\u{f108}";
+pub const TABLE: &str = "\u{e265}";
+pub const IMAGE: &str = "\u{e3f4}";
+pub const BROKEN_IMAGE: &str = "\u{e3ad}";
+pub const SEARCH: &str = "\u{e8b6}";
+pub const SOURCE: &str = "\u{ef42}";
+pub const OUTLINE: &str = "\u{e8de}";
+pub const DARK: &str = "\u{e51c}";
+pub const LIGHT: &str = "\u{e518}";
+pub const CLOSE: &str = "\u{e5cd}";
+pub const UP: &str = "\u{e316}";
+pub const DOWN: &str = "\u{e313}";
+pub const AI: &str = "\u{f06c}";
+pub const CHECKED: &str = "\u{e834}";
+pub const UNCHECKED: &str = "\u{e835}";
+pub const ZOOM_IN: &str = "\u{e8ff}";
+pub const ZOOM_OUT: &str = "\u{e900}";

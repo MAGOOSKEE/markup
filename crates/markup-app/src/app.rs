@@ -1,0 +1,1332 @@
+//! The application window: menus, toolbar, panels and dialogs.
+
+use crate::control::Control;
+use crate::session::{Session, write_file};
+use crate::settings::Settings;
+use crate::surface::{Surface, View};
+use crate::{icons, theme};
+use eframe::egui::{
+    self, Align, Button, Color32, FontId, Frame, Key, KeyboardShortcut, Layout, Margin, Modifiers, RichText,
+    ScrollArea, Sense, Stroke, Ui, ViewportCommand, vec2,
+};
+use markup_core::{self as core, Command, Kind, Mark, Pos};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+#[derive(Clone, PartialEq)]
+enum Next {
+    New,
+    Open(Option<PathBuf>),
+    Quit,
+}
+
+enum Dialog {
+    Unsaved(Next),
+    Overwrite,
+    Link { url: String, existing: bool },
+    Ai,
+    About,
+    Shortcuts,
+    Message(String),
+}
+
+#[derive(Default)]
+struct Find {
+    open: bool,
+    needle: String,
+    with: String,
+    match_case: bool,
+    focus: bool,
+    at: usize,
+    key: (u64, String, bool),
+    hits: Vec<(Pos, Pos)>,
+}
+
+#[derive(Default)]
+struct Source {
+    open: bool,
+    text: String,
+    revision: u64,
+}
+
+/// What a dialog does once it has closed.
+type After = Box<dyn FnOnce(&mut App)>;
+
+pub struct App {
+    session: Arc<Mutex<Session>>,
+    settings: Settings,
+    stored: Settings,
+    surface: Surface,
+    find: Find,
+    source: Source,
+    dialog: Option<Dialog>,
+    control: Option<Control>,
+    families: Option<Vec<String>>,
+    font_filter: String,
+    real_italic: bool,
+    font_version: u64,
+    title: String,
+    quitting: bool,
+    words: (u64, usize, usize),
+    grid: (usize, usize),
+}
+
+const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
+const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+const SAVE_AS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
+const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+const SOURCE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Slash);
+const OUTLINE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::O);
+
+fn lock(session: &Arc<Mutex<Session>>) -> MutexGuard<'_, Session> {
+    session.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, file: Option<PathBuf>) -> Self {
+        Self::with_settings(ctx, file, Settings::load())
+    }
+
+    pub fn with_settings(ctx: &egui::Context, file: Option<PathBuf>, settings: Settings) -> Self {
+        theme::apply(ctx, settings.dark);
+        let real_italic = theme::install_fonts(ctx, theme::load_faces(&settings.font));
+        let mut app = Self {
+            session: Arc::default(),
+            stored: settings.clone(),
+            settings,
+            surface: Surface::default(),
+            find: Find::default(),
+            source: Source::default(),
+            dialog: None,
+            control: None,
+            families: None,
+            font_filter: String::new(),
+            real_italic,
+            font_version: 0,
+            title: String::new(),
+            quitting: false,
+            words: (u64::MAX, 0, 0),
+            grid: (0, 0),
+        };
+        if let Some(path) = file {
+            app.load(&path);
+        }
+        if app.settings.ai_access {
+            app.start_ai(ctx);
+        }
+        app.surface.focus();
+        app
+    }
+
+    fn load(&mut self, path: &Path) {
+        match Session::open(path) {
+            Ok(s) => {
+                let path = s.path.clone();
+                self.replace(s);
+                if let Some(p) = path {
+                    self.settings.recent.retain(|r| *r != p);
+                    self.settings.recent.insert(0, p);
+                    self.settings.recent.truncate(8);
+                }
+            }
+            Err(m) => self.dialog = Some(Dialog::Message(m)),
+        }
+    }
+
+    fn replace(&mut self, mut s: Session) {
+        let mut current = lock(&self.session);
+        // Keeps revisions distinct, so an AI client cannot edit a file it never read.
+        s.editor.revision = current.editor.revision + 1;
+        *current = s;
+        drop(current);
+        self.surface.forget_pictures();
+        self.source.revision = u64::MAX;
+        self.words.0 = u64::MAX;
+        self.surface.focus();
+        self.surface.scroll_to_block = Some(0);
+    }
+
+    fn proceed(&mut self, next: Next, ctx: &egui::Context) {
+        match next {
+            Next::New => self.replace(Session::default()),
+            Next::Open(Some(path)) => self.load(&path),
+            Next::Open(None) => {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("Markdown", &["md", "markdown", "mdown", "txt"])
+                    .add_filter("All files", &["*"])
+                    .pick_file();
+                if let Some(path) = picked {
+                    self.load(&path);
+                }
+            }
+            Next::Quit => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn guard(&mut self, next: Next, ctx: &egui::Context) {
+        let dirty = lock(&self.session).is_dirty();
+        if dirty {
+            self.dialog = Some(Dialog::Unsaved(next));
+        } else {
+            self.proceed(next, ctx);
+        }
+    }
+
+    fn save(&mut self, force: bool) -> bool {
+        let mut s = lock(&self.session);
+        if s.path.is_none() {
+            drop(s);
+            return self.save_as();
+        }
+        if !force && s.changed_on_disk() {
+            drop(s);
+            self.dialog = Some(Dialog::Overwrite);
+            return false;
+        }
+        let result = s.save();
+        drop(s);
+        self.report(result)
+    }
+
+    fn save_as(&mut self) -> bool {
+        let name = lock(&self.session).name();
+        let name = if name == "Untitled" { "Untitled.md".to_owned() } else { name };
+        let picked = rfd::FileDialog::new().add_filter("Markdown", &["md"]).set_file_name(name).save_file();
+        let Some(path) = picked else { return false };
+        let result = lock(&self.session).save_as(path.clone());
+        self.settings.recent.retain(|r| *r != path);
+        self.settings.recent.insert(0, path);
+        self.settings.recent.truncate(8);
+        self.report(result)
+    }
+
+    fn report(&mut self, result: Result<(), String>) -> bool {
+        let ok = result.is_ok();
+        if let Err(m) = result {
+            self.dialog = Some(Dialog::Message(m));
+        }
+        ok
+    }
+
+    fn export_html(&mut self) {
+        let (name, html) = {
+            let s = lock(&self.session);
+            let stem = Path::new(&s.name()).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let html = core::to_html(&s.editor.markdown(), &stem);
+            (format!("{stem}.html"), html)
+        };
+        let picked = rfd::FileDialog::new().add_filter("HTML", &["html"]).set_file_name(name).save_file();
+        if let Some(path) = picked {
+            let result = write_file(&path, html.as_bytes()).map_err(|e| format!("Could not export: {e}"));
+            self.report(result);
+        }
+    }
+
+    fn insert_image(&mut self) {
+        let picked = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]).pick_file();
+        let Some(path) = picked else { return };
+        self.add_image(&path);
+    }
+
+    fn add_image(&mut self, path: &Path) {
+        let mut s = lock(&self.session);
+        let folder = s.path.as_ref().and_then(|p| p.parent().map(Path::to_owned));
+        // A path beside the document stays valid when both are moved together.
+        let relative = folder.and_then(|f| path.strip_prefix(f).ok().map(Path::to_owned));
+        let url = relative.unwrap_or_else(|| path.to_owned()).to_string_lossy().replace('\\', "/");
+        let alt = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        s.editor.run(Command::Image { url, alt });
+    }
+
+    fn start_ai(&mut self, ctx: &egui::Context) {
+        match Control::start(self.session.clone(), ctx.clone()) {
+            Ok(c) => self.control = Some(c),
+            Err(m) => {
+                self.settings.ai_access = false;
+                self.dialog = Some(Dialog::Message(m));
+            }
+        }
+    }
+
+    fn set_font(&mut self, ctx: &egui::Context, name: &str) {
+        self.settings.font = name.to_owned();
+        self.real_italic = theme::install_fonts(ctx, theme::load_faces(name));
+        self.font_version += 1;
+    }
+
+    fn run(&mut self, command: Command) {
+        lock(&self.session).editor.run(command);
+        self.surface.focus();
+        self.surface.scroll_to_caret = true;
+    }
+
+    fn open_link(&mut self) {
+        let link = lock(&self.session).editor.link_here();
+        let existing = link.is_some();
+        self.dialog = Some(Dialog::Link { url: link.map(|l| l.url).unwrap_or_default(), existing });
+    }
+
+    fn toggle_source(&mut self) {
+        self.source.open = !self.source.open;
+        if self.source.open {
+            self.source.revision = u64::MAX;
+        } else {
+            self.surface.focus();
+        }
+    }
+
+    fn go_to_hit(&mut self, step: isize) {
+        let n = self.find.hits.len() as isize;
+        if n == 0 {
+            return;
+        }
+        self.find.at = (self.find.at as isize + step).rem_euclid(n) as usize;
+        let (a, b) = self.find.hits[self.find.at];
+        lock(&self.session).editor.select(a, b);
+        self.surface.scroll_to_block = Some(a.block);
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let hit = |k: &KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(k));
+        // Longer combinations first, since they contain the shorter ones.
+        if hit(&SAVE_AS) {
+            self.save_as();
+        } else if hit(&OUTLINE) {
+            self.settings.outline = !self.settings.outline;
+        } else if hit(&NEW) {
+            self.guard(Next::New, ctx);
+        } else if hit(&OPEN) {
+            self.guard(Next::Open(None), ctx);
+        } else if hit(&SAVE) {
+            self.save(false);
+        } else if hit(&FIND) {
+            self.open_find();
+        } else if hit(&SOURCE) {
+            self.toggle_source();
+        }
+        let zoom = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
+        if hit(&zoom(Key::Plus)) || hit(&zoom(Key::Equals)) {
+            self.settings.zoom = (self.settings.zoom + 0.1).min(2.5);
+        }
+        if hit(&zoom(Key::Minus)) {
+            self.settings.zoom = (self.settings.zoom - 0.1).max(0.5);
+        }
+    }
+
+    fn open_find(&mut self) {
+        let s = lock(&self.session);
+        let (a, b) = s.editor.range();
+        if a.block == b.block && a.cell == b.cell && a.off < b.off {
+            self.find.needle = s.editor.doc.blocks[a.block].cells[a.cell].slice(a.off..b.off).text();
+        }
+        drop(s);
+        self.find.open = true;
+        self.find.focus = true;
+    }
+
+    fn menu(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        egui::MenuBar::new().ui(ui, |ui| {
+            let item = |ui: &mut Ui, name: &str, key: Option<&KeyboardShortcut>| {
+                let mut b = Button::new(name);
+                if let Some(k) = key {
+                    b = b.shortcut_text(ui.ctx().format_shortcut(k));
+                }
+                let hit = ui.add(b).clicked();
+                if hit {
+                    ui.close();
+                }
+                hit
+            };
+            ui.menu_button("File", |ui| {
+                ui.set_min_width(210.0);
+                if item(ui, "New", Some(&NEW)) {
+                    self.guard(Next::New, &ctx);
+                }
+                if item(ui, "Open…", Some(&OPEN)) {
+                    self.guard(Next::Open(None), &ctx);
+                }
+                let recent = self.settings.recent.clone();
+                ui.add_enabled_ui(!recent.is_empty(), |ui| {
+                    ui.menu_button("Open recent", |ui| {
+                        for path in recent {
+                            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            if item(ui, &name, None) {
+                                self.guard(Next::Open(Some(path)), &ctx);
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                if item(ui, "Save", Some(&SAVE)) {
+                    self.save(false);
+                }
+                if item(ui, "Save as…", Some(&SAVE_AS)) {
+                    self.save_as();
+                }
+                if item(ui, "Export HTML…", None) {
+                    self.export_html();
+                }
+                ui.separator();
+                if item(ui, "Quit", None) {
+                    self.guard(Next::Quit, &ctx);
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                ui.set_min_width(180.0);
+                if item(ui, "Undo", None) {
+                    lock(&self.session).editor.undo();
+                }
+                if item(ui, "Redo", None) {
+                    lock(&self.session).editor.redo();
+                }
+                ui.separator();
+                if item(ui, "Select all", None) {
+                    lock(&self.session).editor.select_all();
+                    self.surface.focus();
+                }
+                if item(ui, "Find and replace", Some(&FIND)) {
+                    self.open_find();
+                }
+            });
+            ui.menu_button("Insert", |ui| {
+                ui.set_min_width(180.0);
+                if item(ui, "Link…", None) {
+                    self.open_link();
+                }
+                if item(ui, "Image…", None) {
+                    self.insert_image();
+                }
+                if item(ui, "Table", None) {
+                    self.run(Command::Table { rows: 3, cols: 3 });
+                }
+                if item(ui, "Code block", None) {
+                    self.run(Command::Code);
+                }
+                if item(ui, "Horizontal line", None) {
+                    self.run(Command::Rule);
+                }
+            });
+            ui.menu_button("Format", |ui| {
+                ui.set_min_width(180.0);
+                let entries = [
+                    ("Bold", Command::Toggle(Mark::Bold)),
+                    ("Italic", Command::Toggle(Mark::Italic)),
+                    ("Strikethrough", Command::Toggle(Mark::Strike)),
+                    ("Inline code", Command::Toggle(Mark::Code)),
+                    ("Clear formatting", Command::ClearFormatting),
+                ];
+                for (name, command) in entries {
+                    if item(ui, name, None) {
+                        self.run(command);
+                    }
+                }
+                ui.separator();
+                let entries = [
+                    ("Bulleted list", Command::Bullets),
+                    ("Numbered list", Command::Numbers),
+                    ("Task list", Command::Tasks),
+                    ("Quote", Command::Quote),
+                ];
+                for (name, command) in entries {
+                    if item(ui, name, None) {
+                        self.run(command);
+                    }
+                }
+            });
+            ui.menu_button("View", |ui| {
+                ui.set_min_width(230.0);
+                let mut source = self.source.open;
+                if ui.checkbox(&mut source, "Markdown source").clicked() {
+                    self.toggle_source();
+                }
+                ui.checkbox(&mut self.settings.hover_reveal, "Reveal Markdown on hover");
+                ui.checkbox(&mut self.settings.outline, "Outline");
+                ui.checkbox(&mut self.settings.dark, "Dark theme");
+            });
+            ui.menu_button("AI", |ui| {
+                if item(ui, "AI access…", None) {
+                    self.dialog = Some(Dialog::Ai);
+                }
+            });
+            ui.menu_button("Help", |ui| {
+                ui.set_min_width(170.0);
+                if item(ui, "Keyboard shortcuts", None) {
+                    self.dialog = Some(Dialog::Shortcuts);
+                }
+                if item(ui, "About Markup", None) {
+                    self.dialog = Some(Dialog::About);
+                }
+            });
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        let (style, block, undo, redo, in_table, link) = {
+            let s = lock(&self.session);
+            let e = &s.editor;
+            let b = e.doc.blocks[e.head.block].clone();
+            let table = matches!(b.kind, Kind::Table { .. });
+            (e.current_style(), b, e.can_undo(), e.can_redo(), table, e.link_here().is_some())
+        };
+        let page = !self.source.open;
+        ui.spacing_mut().item_spacing.x = 1.0;
+        ui.spacing_mut().button_padding.x = 4.0;
+        ui.horizontal_wrapped(|ui| {
+            if tool(ui, icons::NEW, "New", true, None) {
+                self.guard(Next::New, &ui.ctx().clone());
+            }
+            if tool(ui, icons::OPEN, "Open", true, None) {
+                self.guard(Next::Open(None), &ui.ctx().clone());
+            }
+            if tool(ui, icons::SAVE, "Save", true, None) {
+                self.save(false);
+            }
+            divider(ui);
+            if tool(ui, icons::UNDO, "Undo", undo, None) {
+                lock(&self.session).editor.undo();
+                self.surface.focus();
+            }
+            if tool(ui, icons::REDO, "Redo", redo, None) {
+                lock(&self.session).editor.redo();
+                self.surface.focus();
+            }
+            divider(ui);
+
+            let name = match &block.kind {
+                Kind::Heading(n) => format!("Heading {n}"),
+                Kind::Code { .. } => "Code".to_owned(),
+                Kind::Raw => "Raw Markdown".to_owned(),
+                Kind::Table { .. } => "Table".to_owned(),
+                Kind::Image { .. } => "Image".to_owned(),
+                _ => "Paragraph".to_owned(),
+            };
+            let mut chosen = None;
+            ui.add_enabled_ui(page, |ui| {
+                egui::ComboBox::from_id_salt("style")
+                    .width(122.0)
+                    .height(320.0)
+                    .selected_text(name)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(block.kind == Kind::Paragraph, "Paragraph").clicked() {
+                            chosen = Some(Command::Paragraph);
+                        }
+                        for n in 1..=6u8 {
+                            let size = [22.0, 19.0, 17.0, 15.0, 14.0, 13.0][n as usize - 1];
+                            let on = block.kind == Kind::Heading(n);
+                            let text = RichText::new(format!("Heading {n}"))
+                                .font(FontId::new(size, theme::family("semibold")));
+                            if ui.selectable_label(on, text).clicked() && !on {
+                                chosen = Some(Command::Heading(n));
+                            }
+                        }
+                        let on = matches!(block.kind, Kind::Code { .. });
+                        if ui.selectable_label(on, RichText::new("Code").monospace()).clicked() && !on {
+                            chosen = Some(Command::Code);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Text style");
+            });
+            if let Some(c) = chosen {
+                self.run(c);
+            }
+            self.font_picker(ui);
+            let mut size = self.settings.size;
+            let drag = egui::DragValue::new(&mut size).range(10.0..=32.0).speed(0.1).fixed_decimals(0);
+            if ui.add(drag).on_hover_text("Page text size").changed() {
+                self.settings.size = size;
+            }
+            divider(ui);
+
+            let literal = block.is_literal() || block.is_void();
+            let text = page && !literal;
+            for (icon, tip, mark) in [
+                (icons::BOLD, "Bold", Mark::Bold),
+                (icons::ITALIC, "Italic", Mark::Italic),
+                (icons::STRIKE, "Strikethrough", Mark::Strike),
+                (icons::CODE, "Inline code", Mark::Code),
+            ] {
+                if tool(ui, icon, tip, text, style.has(mark)) {
+                    self.run(Command::Toggle(mark));
+                }
+            }
+            if tool(ui, icons::LINK, "Link", text, link) {
+                self.open_link();
+            }
+            if tool(ui, icons::CLEAR, "Clear formatting", text, None) {
+                self.run(Command::ClearFormatting);
+            }
+            divider(ui);
+
+            let marker = block.list.map(|l| l.marker);
+            let para = text && !in_table;
+            let bullets = matches!(marker, Some(core::Marker::Bullet));
+            let numbers = matches!(marker, Some(core::Marker::Ordered(_)));
+            let tasks = matches!(marker, Some(core::Marker::Task(_)));
+            for (icon, tip, command, on, enabled) in [
+                (icons::BULLETS, "Bulleted list", Command::Bullets, Some(bullets), para),
+                (icons::NUMBERS, "Numbered list", Command::Numbers, Some(numbers), para),
+                (icons::TASKS, "Task list", Command::Tasks, Some(tasks), para),
+                (icons::OUTDENT, "Decrease indent", Command::Outdent, None, para && marker.is_some()),
+                (icons::INDENT, "Increase indent", Command::Indent, None, para && marker.is_some()),
+                (icons::QUOTE, "Quote", Command::Quote, Some(block.quote > 0), page),
+            ] {
+                if tool(ui, icon, tip, enabled, on) {
+                    self.run(command);
+                }
+            }
+            divider(ui);
+
+            self.table_picker(ui, page && !in_table);
+            if tool(ui, icons::IMAGE, "Image", page, None) {
+                self.insert_image();
+            }
+            let is_code = matches!(block.kind, Kind::Code { .. });
+            if tool(ui, icons::CODE_BLOCK, "Code block", page && !in_table, is_code) {
+                self.run(Command::Code);
+            }
+            if tool(ui, icons::RULE, "Horizontal line", page, None) {
+                self.run(Command::Rule);
+            }
+            divider(ui);
+
+            if tool(ui, icons::SEARCH, "Find and replace", true, self.find.open) {
+                if self.find.open { self.find.open = false } else { self.open_find() }
+            }
+            if tool(ui, icons::SOURCE, "Markdown source", true, self.source.open) {
+                self.toggle_source();
+            }
+            if tool(ui, icons::OUTLINE, "Outline", true, self.settings.outline) {
+                self.settings.outline = !self.settings.outline;
+            }
+            let theme_icon = if self.settings.dark { icons::LIGHT } else { icons::DARK };
+            if tool(ui, theme_icon, "Switch theme", true, None) {
+                self.settings.dark = !self.settings.dark;
+            }
+            if tool(ui, icons::AI, "AI access", true, self.control.is_some()) {
+                self.dialog = Some(Dialog::Ai);
+            }
+        });
+        if in_table && page {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Table").small().weak());
+                ui.add_space(10.0);
+                for (name, command) in [
+                    ("Row above", Command::RowAbove),
+                    ("Row below", Command::RowBelow),
+                    ("Delete row", Command::DeleteRow),
+                    ("Column left", Command::ColumnLeft),
+                    ("Column right", Command::ColumnRight),
+                    ("Delete column", Command::DeleteColumn),
+                    ("Align left", Command::AlignColumn(core::Align::Left)),
+                    ("Center", Command::AlignColumn(core::Align::Center)),
+                    ("Align right", Command::AlignColumn(core::Align::Right)),
+                    ("Delete table", Command::DeleteTable),
+                ] {
+                    if ui.add(Button::new(RichText::new(name).small()).frame(false)).clicked() {
+                        self.run(command);
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+        }
+        if let (Kind::Code { lang }, true) = (&block.kind, page) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Code language").small().weak());
+                ui.add_space(6.0);
+                let mut value = lang.clone();
+                if ui.add(egui::TextEdit::singleline(&mut value).desired_width(120.0)).changed() {
+                    let mut s = lock(&self.session);
+                    let at = s.editor.head.block;
+                    s.editor.set_code_lang(at, &value);
+                }
+            });
+        }
+    }
+
+    fn font_picker(&mut self, ui: &mut Ui) {
+        let mut chosen = None;
+        let current = self.settings.font.clone();
+        egui::ComboBox::from_id_salt("font")
+            .width(132.0)
+            .height(360.0)
+            .truncate()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .selected_text(&current)
+            .show_ui(ui, |ui| {
+                let families = self.families.get_or_insert_with(theme::system_families);
+                ui.add(egui::TextEdit::singleline(&mut self.font_filter).hint_text("Search fonts"));
+                let filter = self.font_filter.to_lowercase();
+                let names = std::iter::once(theme::DEFAULT_FONT).chain(families.iter().map(String::as_str));
+                for name in names.filter(|n| n.to_lowercase().contains(&filter)) {
+                    if ui.selectable_label(name == current, name).clicked() {
+                        chosen = Some(name.to_owned());
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Page font");
+        if let Some(name) = chosen {
+            self.set_font(&ui.ctx().clone(), &name);
+            self.surface.focus();
+        }
+    }
+
+    fn table_picker(&mut self, ui: &mut Ui, enabled: bool) {
+        let mut chosen = None;
+        ui.add_enabled_ui(enabled, |ui| {
+            let button = icon_button(icons::TABLE, false, ui);
+            let (response, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+                let (mut rows, mut cols) = self.grid;
+                let cell = 18.0;
+                let (rect, r) = ui.allocate_exact_size(vec2(8.0 * cell, 8.0 * cell), Sense::click());
+                if let Some(p) = r.hover_pos() {
+                    cols = ((p.x - rect.left()) / cell) as usize + 1;
+                    rows = ((p.y - rect.top()) / cell) as usize + 1;
+                    (rows, cols) = (rows.clamp(1, 8), cols.clamp(1, 8));
+                    self.grid = (rows, cols);
+                }
+                let pal = theme::palette(self.settings.dark);
+                for row in 0..8 {
+                    for col in 0..8 {
+                        let min = rect.min + vec2(col as f32 * cell, row as f32 * cell);
+                        let r = egui::Rect::from_min_size(min, vec2(cell - 3.0, cell - 3.0));
+                        let on = row < rows && col < cols;
+                        let fill = if on { pal.accent_soft } else { pal.page };
+                        let edge = if on { pal.accent } else { pal.line };
+                        ui.painter().rect(r, 1.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+                    }
+                }
+                ui.label(RichText::new(format!("{cols} × {rows}")).small());
+                if r.clicked() && rows > 0 {
+                    chosen = Some((rows.max(2), cols));
+                    ui.close();
+                }
+            });
+            response.on_hover_text("Table");
+        });
+        if let Some((rows, cols)) = chosen {
+            self.grid = (0, 0);
+            self.run(Command::Table { rows, cols });
+        }
+    }
+
+    fn find_bar(&mut self, ui: &mut Ui) {
+        let mut step = None;
+        let mut replace = None;
+        ui.horizontal(|ui| {
+            let field = |text| egui::TextEdit::singleline(text).desired_width(200.0);
+            let needle = ui.add(field(&mut self.find.needle).hint_text("Find"));
+            if self.find.focus {
+                needle.request_focus();
+                self.find.focus = false;
+            }
+            if needle.changed() {
+                self.find.at = 0;
+            }
+            if needle.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                step = Some(if ui.input(|i| i.modifiers.shift) { -1 } else { 1 });
+                needle.request_focus();
+            }
+            let n = self.find.hits.len();
+            let count = if n == 0 { "No matches".to_owned() } else { format!("{} of {n}", self.find.at + 1) };
+            ui.add_sized([80.0, 18.0], egui::Label::new(RichText::new(count).small().weak()));
+            if tool(ui, icons::UP, "Previous match", n > 0, None) {
+                step = Some(-1);
+            }
+            if tool(ui, icons::DOWN, "Next match", n > 0, None) {
+                step = Some(1);
+            }
+            ui.checkbox(&mut self.find.match_case, "Match case");
+            ui.add(field(&mut self.find.with).hint_text("Replace with"));
+            if ui.add_enabled(n > 0, Button::new("Replace")).clicked() {
+                replace = Some(false);
+            }
+            if ui.add_enabled(n > 0, Button::new("Replace all")).clicked() {
+                replace = Some(true);
+            }
+            let escape = ui.input(|i| i.key_pressed(Key::Escape));
+            if tool(ui, icons::CLOSE, "Close", true, None) || escape {
+                self.find.open = false;
+                self.surface.focus();
+            }
+        });
+        match replace {
+            Some(true) => {
+                let f = &self.find;
+                lock(&self.session).editor.replace_all(&f.needle, &f.with, f.match_case);
+            }
+            Some(false) => {
+                if let Some(hit) = self.find.hits.get(self.find.at) {
+                    lock(&self.session).editor.replace_one(*hit, &self.find.with);
+                }
+            }
+            None => {}
+        }
+        self.refresh_hits();
+        if let Some(step) = step {
+            self.go_to_hit(step);
+        }
+    }
+
+    fn refresh_hits(&mut self) {
+        let s = lock(&self.session);
+        let f = &mut self.find;
+        let key = (s.editor.revision, f.needle.clone(), f.match_case);
+        if f.key != key {
+            f.hits = s.editor.find(&f.needle, f.match_case);
+            f.at = f.at.min(f.hits.len().saturating_sub(1));
+            f.key = key;
+        }
+    }
+
+    fn outline(&mut self, ui: &mut Ui) {
+        ui.add_space(8.0);
+        ui.label(RichText::new("Outline").font(FontId::new(13.0, theme::family("semibold"))));
+        ui.add_space(4.0);
+        let heads = lock(&self.session).editor.doc.outline();
+        if heads.is_empty() {
+            ui.label(RichText::new("Headings appear here.").small().weak());
+            return;
+        }
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for (block, level, text) in heads {
+                ui.horizontal(|ui| {
+                    ui.add_space((level as f32 - 1.0) * 12.0);
+                    let text = if text.is_empty() { "Untitled heading".to_owned() } else { text };
+                    let size = if level == 1 { 13.0 } else { 12.5 };
+                    let label = RichText::new(text).size(size);
+                    if ui.add(Button::new(label).frame(false).truncate()).clicked() {
+                        lock(&self.session).editor.collapse(Pos::new(block, 0, 0));
+                        self.surface.scroll_to_block = Some(block);
+                        self.surface.focus();
+                    }
+                });
+            }
+        });
+    }
+
+    fn status(&mut self, ui: &mut Ui) {
+        let (words, chars, dirty) = {
+            let mut s = lock(&self.session);
+            if self.words.0 != s.editor.revision {
+                self.words = (s.editor.revision, s.editor.doc.word_count(), s.editor.doc.char_count());
+            }
+            (self.words.1, self.words.2, s.is_dirty())
+        };
+        ui.horizontal(|ui| {
+            let small = |t: String| RichText::new(t).small();
+            ui.label(small(format!("{words} words")));
+            ui.separator();
+            ui.label(small(format!("{chars} characters")));
+            ui.separator();
+            ui.label(small(if dirty { "Unsaved changes" } else { "Saved" }.to_owned()));
+            if let Some(c) = &self.control {
+                ui.separator();
+                let calls = c.calls.load(std::sync::atomic::Ordering::Relaxed);
+                ui.label(small(format!("AI access on, {calls} requests")));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if tool_small(ui, icons::ZOOM_IN, "Zoom in") {
+                    self.settings.zoom = (self.settings.zoom + 0.1).min(2.5);
+                }
+                let text = format!("{:.0}%", self.settings.zoom * 100.0);
+                if ui.add(Button::new(small(text)).frame(false)).on_hover_text("Reset zoom").clicked() {
+                    self.settings.zoom = 1.0;
+                }
+                if tool_small(ui, icons::ZOOM_OUT, "Zoom out") {
+                    self.settings.zoom = (self.settings.zoom - 0.1).max(0.5);
+                }
+            });
+        });
+    }
+
+    fn source_view(&mut self, ui: &mut Ui) {
+        let mut s = lock(&self.session);
+        if self.source.revision != s.editor.revision {
+            self.source.text = s.editor.markdown();
+            self.source.revision = s.editor.revision;
+        }
+        let size = self.settings.size * 0.9 * self.settings.zoom;
+        let width = (820.0 * self.settings.zoom).min(ui.available_width() - 24.0);
+        let pal = theme::palette(self.settings.dark);
+        ui.vertical_centered(|ui| {
+            ui.add_space(16.0);
+            let stroke = Stroke::new(1.0, pal.page_edge);
+            Frame::new().fill(pal.page).stroke(stroke).inner_margin(Margin::same(28)).show(ui, |ui| {
+                let edit = egui::TextEdit::multiline(&mut self.source.text)
+                    .font(FontId::monospace(size))
+                    .frame(Frame::NONE)
+                    .lock_focus(true)
+                    .desired_width(width - 56.0)
+                    .desired_rows(30);
+                if ui.add(edit).changed() {
+                    s.editor.set_markdown(&self.source.text);
+                    self.source.revision = s.editor.revision;
+                }
+            });
+            ui.add_space(24.0);
+        });
+    }
+
+    fn page(&mut self, ui: &mut Ui) {
+        let mut s = lock(&self.session);
+        let folder = s.path.as_ref().and_then(|p| p.parent().map(Path::to_owned));
+        let view = View {
+            palette: theme::palette(self.settings.dark),
+            size: self.settings.size,
+            zoom: self.settings.zoom,
+            real_italic: self.real_italic,
+            font_version: self.font_version,
+            hover_reveal: self.settings.hover_reveal,
+            matches: if self.find.open { &self.find.hits } else { &[] },
+            folder: folder.as_deref(),
+            active: self.dialog.is_none(),
+        };
+        let out = self.surface.show(ui, &mut s.editor, &view);
+        drop(s);
+        if out.edit_link {
+            self.open_link();
+        }
+        if let Some(url) = out.open_url {
+            let safe = ["http://", "https://", "mailto:"].iter().any(|p| url.to_lowercase().starts_with(p));
+            if safe {
+                let _ = open::that_detached(url);
+            } else {
+                self.dialog =
+                    Some(Dialog::Message(format!("Only web and mail links can be opened. This one is: {url}")));
+            }
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else { return };
+        let mut keep = true;
+        let mut after: Option<After> = None;
+        let response = egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
+            ui.set_width(match dialog {
+                Dialog::Ai | Dialog::Shortcuts => 520.0,
+                _ => 380.0,
+            });
+            match &mut dialog {
+                Dialog::Unsaved(next) => {
+                    ui.heading("Save your changes?");
+                    ui.label("This document has changes that are not saved.");
+                    buttons(ui, |ui| {
+                        let next = next.clone();
+                        if primary(ui, "Save").clicked() {
+                            keep = false;
+                            let (next, ctx) = (next.clone(), ctx.clone());
+                            after = Some(Box::new(move |app| {
+                                if app.save(false) {
+                                    app.proceed(next, &ctx);
+                                }
+                            }));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                        if ui.button("Discard").clicked() {
+                            keep = false;
+                            let ctx = ctx.clone();
+                            after = Some(Box::new(move |app| app.proceed(next, &ctx)));
+                        }
+                    });
+                }
+                Dialog::Overwrite => {
+                    ui.heading("The file changed on disk");
+                    ui.label("Another program changed this file after it was opened. Saving replaces that version.");
+                    buttons(ui, |ui| {
+                        if ui.button("Save as…").clicked() {
+                            keep = false;
+                            after = Some(Box::new(|app| {
+                                app.save_as();
+                            }));
+                        }
+                        if ui.button("Replace").clicked() {
+                            keep = false;
+                            after = Some(Box::new(|app| {
+                                app.save(true);
+                            }));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+                Dialog::Link { url, existing } => {
+                    ui.heading("Link");
+                    let edit = ui.add(egui::TextEdit::singleline(url).desired_width(f32::INFINITY).hint_text("Address"));
+                    if !edit.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        keep = false;
+                        let url = url.clone();
+                        after = Some(Box::new(move |app| app.run(Command::Link(Some(url)))));
+                    } else {
+                        edit.request_focus();
+                    }
+                    buttons(ui, |ui| {
+                        if primary(ui, "Apply").clicked() {
+                            keep = false;
+                            let url = url.clone();
+                            after = Some(Box::new(move |app| app.run(Command::Link(Some(url)))));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                        if *existing && ui.button("Remove link").clicked() {
+                            keep = false;
+                            after = Some(Box::new(|app| app.run(Command::Link(None))));
+                        }
+                    });
+                }
+                Dialog::Ai => {
+                    ui.heading("AI access");
+                    ui.label(
+                        "Lets an AI assistant on this computer read and edit the open document through the Model \
+                         Context Protocol. Every AI edit is one undo step.",
+                    );
+                    let mut on = self.control.is_some();
+                    if ui.checkbox(&mut on, "Allow AI access").changed() {
+                        self.settings.ai_access = on;
+                        self.control = None;
+                        if on {
+                            after = Some(Box::new({
+                                let ctx = ctx.clone();
+                                move |app| app.start_ai(&ctx)
+                            }));
+                        }
+                    }
+                    ui.separator();
+                    ui.label("Add Markup to your assistant with this configuration:");
+                    let server = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.join(format!("markup-mcp{}", std::env::consts::EXE_SUFFIX))))
+                        .unwrap_or_else(|| "markup-mcp".into());
+                    let config = serde_json::json!({ "mcpServers": { "markup": { "command": server } } });
+                    let mut text = serde_json::to_string_pretty(&config).unwrap_or_default();
+                    ui.add(egui::TextEdit::multiline(&mut text.as_str()).code_editor().desired_rows(7).desired_width(f32::INFINITY));
+                    buttons(ui, |ui| {
+                        if primary(ui, "Done").clicked() {
+                            keep = false;
+                        }
+                        if ui.button("Copy configuration").clicked() {
+                            ctx.copy_text(std::mem::take(&mut text));
+                        }
+                    });
+                }
+                Dialog::About => {
+                    ui.heading("Markup");
+                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.label("A graphical Markdown editor.");
+                    ui.label(RichText::new("PolyForm Noncommercial License 1.0.0. Lexend is used under the SIL Open Font License and Material Icons under the Apache License 2.0.").small().weak());
+                    buttons(ui, |ui| {
+                        if primary(ui, "Close").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+                Dialog::Shortcuts => {
+                    ui.heading("Keyboard shortcuts");
+                    let cmd = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl " };
+                    let rows = [
+                        ("Bold, italic, inline code", "B, I, E"),
+                        ("Strikethrough", "Shift X"),
+                        ("Link", "K"),
+                        ("Clear formatting", "\\"),
+                        ("Paragraph, headings 1 to 6", "0, 1 to 6"),
+                        ("Numbered, bulleted, task list", "Shift 7, 8, 9"),
+                        ("Quote, code block", "Shift Q, Shift K"),
+                        ("Indent, outdent", "], ["),
+                        ("Leave a code block or table", "Enter"),
+                        ("Find and replace", "F"),
+                        ("Markdown source", "/"),
+                        ("Outline", "Shift O"),
+                        ("Open a link", "Click"),
+                        ("Paste as plain text", "Shift V"),
+                    ];
+                    egui::Grid::new("keys").num_columns(2).spacing([40.0, 6.0]).show(ui, |ui| {
+                        for (what, keys) in rows {
+                            ui.label(what);
+                            ui.label(RichText::new(format!("{cmd} {keys}")).weak());
+                            ui.end_row();
+                        }
+                    });
+                    buttons(ui, |ui| {
+                        if primary(ui, "Close").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+                Dialog::Message(text) => {
+                    ui.heading("Markup");
+                    ui.label(text.as_str());
+                    buttons(ui, |ui| {
+                        if primary(ui, "Close").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+            }
+        });
+        if response.should_close() {
+            keep = false;
+        }
+        if keep {
+            self.dialog = Some(dialog);
+        } else {
+            self.surface.focus();
+        }
+        if let Some(f) = after {
+            f(self);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.shortcuts(&ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && lock(&self.session).is_dirty() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.dialog = Some(Dialog::Unsaved(Next::Quit));
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        for path in dropped {
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if ["png", "jpg", "jpeg", "gif", "webp"].contains(&ext.as_str()) {
+                self.add_image(&path);
+            } else if self.dialog.is_none() {
+                self.guard(Next::Open(Some(path)), &ctx);
+            }
+        }
+        if self.find.open {
+            self.refresh_hits();
+        }
+
+        let pal = theme::palette(self.settings.dark);
+        let bar = |m: Margin| Frame::new().fill(pal.chrome).inner_margin(m);
+        egui::Panel::top("menu").frame(bar(Margin::symmetric(8, 3))).show(ui, |ui| self.menu(ui));
+        egui::Panel::top("tools").frame(bar(Margin::symmetric(8, 5))).show(ui, |ui| self.toolbar(ui));
+        if self.find.open && !self.source.open {
+            egui::Panel::top("find").frame(bar(Margin::symmetric(10, 5))).show(ui, |ui| self.find_bar(ui));
+        }
+        egui::Panel::bottom("status").frame(bar(Margin::symmetric(12, 3))).show(ui, |ui| self.status(ui));
+        if self.settings.outline {
+            egui::Panel::left("outline")
+                .frame(bar(Margin::symmetric(12, 6)))
+                .default_size(210.0)
+                .resizable(true)
+                .show(ui, |ui| self.outline(ui));
+        }
+        egui::CentralPanel::default().frame(Frame::new().fill(pal.canvas)).show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt(self.source.open)
+                .auto_shrink(false)
+                .show(ui, |ui| if self.source.open { self.source_view(ui) } else { self.page(ui) });
+        });
+        self.dialogs(&ctx);
+
+        let title = {
+            let mut s = lock(&self.session);
+            let mark = if s.is_dirty() { " (edited)" } else { "" };
+            format!("{}{mark} · Markup", s.name())
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+        if self.settings.dark != self.stored.dark {
+            theme::apply(&ctx, self.settings.dark);
+        }
+        if self.settings != self.stored && !ctx.input(|i| i.pointer.any_down()) {
+            self.settings.store();
+            self.stored = self.settings.clone();
+        }
+    }
+}
+
+fn icon_button(icon: &str, on: bool, ui: &Ui) -> Button<'static> {
+    let v = &ui.visuals().widgets;
+    let text = RichText::new(icon.to_owned()).font(FontId::new(19.0, theme::family("icons")));
+    let fill = if on { v.active.weak_bg_fill } else { Color32::TRANSPARENT };
+    Button::new(text).fill(fill).stroke(Stroke::NONE).min_size(vec2(28.0, 28.0))
+}
+
+/// A toolbar button. With `on`, it is a toggle and shows its state.
+fn tool(ui: &mut Ui, icon: &str, tip: &str, enabled: bool, on: impl Into<Option<bool>>) -> bool {
+    let on = on.into();
+    let button = icon_button(icon, on == Some(true), ui);
+    let r = ui.add_enabled(enabled, button).on_hover_text(tip);
+    r.widget_info(|| match on {
+        Some(on) => egui::WidgetInfo::selected(egui::Role::Button, enabled, on, tip),
+        None => egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip),
+    });
+    r.clicked()
+}
+
+fn tool_small(ui: &mut Ui, icon: &str, tip: &str) -> bool {
+    let text = RichText::new(icon).font(FontId::new(16.0, theme::family("icons")));
+    let r = ui.add(Button::new(text).frame(false)).on_hover_text(tip);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+    r.clicked()
+}
+
+fn divider(ui: &mut Ui) {
+    ui.add_space(3.0);
+    ui.add(egui::Separator::default().vertical().spacing(7.0));
+    ui.add_space(3.0);
+}
+
+fn buttons(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(12.0);
+    ui.with_layout(Layout::right_to_left(Align::Center), add);
+}
+
+fn primary(ui: &mut Ui, text: &str) -> egui::Response {
+    let accent = ui.visuals().hyperlink_color;
+    let on = if ui.visuals().dark_mode { Color32::BLACK } else { Color32::WHITE };
+    ui.add(Button::new(RichText::new(text).color(on)).fill(accent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    fn window(markdown: &str, settings: Settings) -> Harness<'static, App> {
+        let mut harness = Harness::builder()
+            .with_size(vec2(1200.0, 800.0))
+            .with_step_dt(1.0 / 60.0)
+            .build_eframe(|cc| App::with_settings(&cc.egui_ctx, None, settings));
+        lock(&harness.state().session).editor = core::Editor::from_markdown(markdown);
+        harness.run_steps(4);
+        harness
+    }
+
+    fn text(h: &Harness<'static, App>) -> String {
+        lock(&h.state().session).editor.markdown()
+    }
+
+    fn type_text(h: &mut Harness<'static, App>, s: &str) {
+        for c in s.chars() {
+            h.event(egui::Event::Text(c.to_string()));
+            h.run_steps(1);
+        }
+    }
+
+    #[test]
+    fn typing_and_shortcuts_reach_the_document() {
+        let mut h = window("", Settings::default());
+        type_text(&mut h, "# Title");
+        h.key_press(Key::Enter);
+        h.run_steps(2);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::B);
+        h.run_steps(2);
+        type_text(&mut h, "bold");
+        assert_eq!(text(&h), "# Title\n\n**bold**\n");
+        h.key_press(Key::ArrowUp);
+        h.run_steps(2);
+        assert_eq!(lock(&h.state().session).editor.head.block, 0);
+    }
+
+    #[test]
+    fn toolbar_formats_the_selection() {
+        let mut h = window("some words\n", Settings::default());
+        lock(&h.state().session).editor.select(Pos::new(0, 0, 0), Pos::new(0, 0, 4));
+        h.run_steps(2);
+        h.get_by_label("Bold").click();
+        h.run_steps(3);
+        assert_eq!(text(&h), "**some** words\n");
+        h.get_by_label("Bulleted list").click();
+        h.run_steps(3);
+        assert_eq!(text(&h), "- **some** words\n");
+    }
+
+    #[test]
+    fn every_view_draws() {
+        let sample = "# A\n\n- x\n  1. y\n- [ ] z\n\n> q **b** [l](u)\n\n| a | b |\n|:-:|--:|\n| 1 | |\n\n```rs\nx\n```\n\n---\n\n![i](none.png)\n\n<div>r</div>\n";
+        for dark in [false, true] {
+            let s = Settings { dark, hover_reveal: true, ..Settings::default() };
+            let mut h = window(sample, s);
+            for y in (120..780).step_by(30) {
+                h.hover_at(egui::pos2(700.0, y as f32));
+                h.run_steps(1);
+            }
+            h.state_mut().toggle_source();
+            h.run_steps(3);
+            h.state_mut().toggle_source();
+            h.state_mut().open_find();
+            h.run_steps(3);
+            h.state_mut().dialog = Some(Dialog::Ai);
+            h.run_steps(3);
+            assert_eq!(text(&h), sample);
+        }
+    }
+
+    #[test]
+    fn layouts_are_rebuilt_with_the_font_texture() {
+        let mut h = window("# A\n\ntext\n", Settings::default());
+        let before = h.state().surface.galleys();
+        h.run_steps(2);
+        let kept = h.state().surface.galleys();
+        assert!(kept.iter().all(|g| before.iter().any(|b| Arc::ptr_eq(b, g))));
+        // Rebuilds the texture without changing anything else a layout depends on.
+        let data = include_bytes!("../../../assets/fonts/Lexend-Bold.ttf");
+        let faces = theme::Faces { regular: Some(egui::FontData::from_static(data)), ..Default::default() };
+        theme::install_fonts(&h.ctx, faces);
+        h.run_steps(3);
+        let after = h.state().surface.galleys();
+        assert!(!after.is_empty());
+        assert!(after.iter().all(|g| kept.iter().all(|b| !Arc::ptr_eq(b, g))));
+    }
+
+    fn press(h: &mut Harness<'static, App>, pos: egui::Pos2, pressed: bool) {
+        h.event(egui::Event::PointerMoved(pos));
+        h.run_steps(1);
+        let button = egui::PointerButton::Primary;
+        h.event(egui::Event::PointerButton { pos, button, pressed, modifiers: Modifiers::default() });
+        h.run_steps(1);
+    }
+
+    #[test]
+    fn the_mouse_places_the_caret_selects_and_ticks_tasks() {
+        let mut h =
+            window("one two three\n\nsecond\n\n- [ ] task\n", Settings { outline: false, ..Settings::default() });
+        let caret = |h: &Harness<'static, App>, b, o| h.state().surface.caret_of(Pos::new(b, 0, o)).center();
+        let at = |h: &Harness<'static, App>| lock(&h.state().session).editor.range();
+
+        let p = caret(&h, 1, 3);
+        press(&mut h, p, true);
+        press(&mut h, p, false);
+        assert_eq!(at(&h), (Pos::new(1, 0, 3), Pos::new(1, 0, 3)));
+
+        let (a, b) = (caret(&h, 0, 4), caret(&h, 1, 2));
+        press(&mut h, a, true);
+        h.event(egui::Event::PointerMoved(b));
+        h.run_steps(2);
+        press(&mut h, b, false);
+        assert_eq!(at(&h), (Pos::new(0, 0, 4), Pos::new(1, 0, 2)));
+
+        h.run_steps(40);
+        let p = caret(&h, 0, 5);
+        for pressed in [true, false, true, false] {
+            press(&mut h, p, pressed);
+        }
+        assert_eq!(at(&h), (Pos::new(0, 0, 4), Pos::new(0, 0, 7)));
+
+        let p = caret(&h, 2, 0) - vec2(16.0 * 0.85, 0.0);
+        press(&mut h, p, true);
+        press(&mut h, p, false);
+        assert_eq!(text(&h), "one two three\n\nsecond\n\n- [x] task\n");
+    }
+}
