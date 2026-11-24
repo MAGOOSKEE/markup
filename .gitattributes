@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.ai binary
+*.icns binary
+*.otf binary
+*.png binary
+*.ttf binary
