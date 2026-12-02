@@ -186,6 +186,255 @@ fn copy_and_paste_keeps_structure() {
 }
 
 #[test]
+fn typed_markdown_stays_as_typed_when_autoformat_is_off() {
+    let mut e = Editor::default();
+    e.autoformat = false;
+    type_in(&mut e, "## not a heading and **not bold**");
+    assert_eq!(e.doc.blocks[0].kind, Kind::Paragraph);
+    assert_eq!(e.doc.blocks[0].cells[0].text(), "## not a heading and **not bold**");
+    e.autoformat = true;
+    e.select_all();
+    e.insert_text("x");
+    type_in(&mut e, "\n## head");
+    assert_eq!(e.doc.blocks[1].kind, Kind::Heading(2));
+}
+
+const CENTERED: &str = "Before
+
+<div align=\"center\">
+
+# Welcome
+
+![logo](logo.png)
+
+Some *text*.
+
+</div>
+
+After
+";
+
+#[test]
+fn alignment_wrappers_are_read_and_kept_byte_for_byte() {
+    for case in [
+        CENTERED,
+        "<div align=\"right\">
+
+Text
+
+</div>
+",
+        "<div align=\"left\">
+
+Text
+
+</div>",
+    ] {
+        assert_eq!(to_markdown(&parse(case)), case, "{case:?}");
+    }
+    let doc = parse(CENTERED);
+    let sides: Vec<Align> = doc.blocks.iter().map(|b| b.aligned()).collect();
+    assert_eq!(sides, [Align::None, Align::Center, Align::Center, Align::Center, Align::None]);
+    assert!(matches!(doc.blocks[2].kind, Kind::Image { .. }));
+}
+
+#[test]
+fn other_wrappers_stay_raw() {
+    for case in [
+        "<div align=\"center\">
+
+- a
+- b
+
+</div>
+",
+        "<div align=\"center\">
+
+> quote
+
+</div>
+",
+        "<div align=\"center\">
+tight
+</div>
+",
+        "<div align=\"justify\">
+
+text
+
+</div>
+",
+        "<div align=\"center\">
+
+text
+",
+        "<div align=\"center\">
+
+</div>
+",
+    ] {
+        let doc = parse(case);
+        assert!(doc.blocks.iter().all(|b| b.aligned() == Align::None), "{case:?}");
+        assert_eq!(to_markdown(&doc), case, "{case:?}");
+    }
+}
+
+#[test]
+fn align_command_moves_paragraphs_headings_and_pictures() {
+    let mut e = Editor::from_markdown(
+        "# Head
+
+![alt](a.png)
+
+- item
+
+text
+",
+    );
+    e.select_all();
+    e.run(Command::AlignBlock(Align::Center));
+    // The list item cannot be aligned and is written as before.
+    assert_eq!(
+        e.markdown(),
+        "<div align=\"center\">
+
+# Head
+
+</div>
+
+<div align=\"center\">
+
+![alt](a.png)
+
+</div>
+
+- item
+
+<div align=\"center\">
+
+text
+
+</div>
+"
+    );
+    assert_eq!(e.doc.blocks.iter().filter(|b| b.aligned() == Align::Center).count(), 3);
+    e.run(Command::AlignBlock(Align::Right));
+    assert!(e.markdown().contains(
+        "<div align=\"right\">
+
+# Head"
+    ));
+    e.run(Command::AlignBlock(Align::Left));
+    assert_eq!(
+        e.markdown(),
+        "# Head
+
+![alt](a.png)
+
+- item
+
+text
+"
+    );
+    e.undo();
+    e.undo();
+    e.undo();
+    assert_eq!(
+        e.markdown(),
+        "# Head
+
+![alt](a.png)
+
+- item
+
+text
+"
+    );
+    assert!(!e.is_dirty());
+}
+
+#[test]
+fn aligned_text_survives_editing_and_a_second_read() {
+    let mut e = Editor::from_markdown(CENTERED);
+    e.collapse(Pos::new(3, 0, 4));
+    e.insert_text("!");
+    e.enter();
+    type_in(&mut e, "next");
+    assert!(e.is_dirty());
+    let text = e.markdown();
+    assert_eq!(e.block_align(), Align::Center);
+    let back = Editor::from_markdown(&text);
+    let sides: Vec<Align> = back.doc.blocks.iter().map(|b| b.aligned()).collect();
+    assert_eq!(sides, [Align::None, Align::Center, Align::Center, Align::Center, Align::Center, Align::None]);
+    assert_eq!(back.markdown(), text);
+    // One wrapper holds the neighbours that share a side.
+    assert_eq!(text.matches("<div").count(), 1);
+}
+
+#[test]
+fn becoming_a_list_or_quote_drops_the_alignment() {
+    let mut e = Editor::from_markdown(
+        "<div align=\"center\">
+
+text
+
+</div>
+",
+    );
+    e.run(Command::Bullets);
+    assert_eq!(
+        e.markdown(),
+        "- text
+"
+    );
+    e.run(Command::Bullets);
+    assert_eq!(
+        e.markdown(),
+        "text
+"
+    );
+}
+
+#[test]
+fn alignment_copies_and_pastes() {
+    let mut e = Editor::from_markdown(CENTERED);
+    e.select_all();
+    let text = e.copy().expect("selection");
+    let mut f = Editor::default();
+    f.paste(&text);
+    // Pasted blocks are written fresh, which spells emphasis with underscores.
+    assert_eq!(f.markdown(), CENTERED.replace("*text*", "_text_"));
+    // Text from elsewhere is read the same way.
+    let mut g = Editor::default();
+    g.paste(
+        "<div align=\"right\">
+
+hello
+
+</div>",
+    );
+    assert_eq!(g.doc.blocks[0].aligned(), Align::Right);
+}
+
+#[test]
+fn html_export_turns_wrappers_into_text_align() {
+    let html = to_html(CENTERED, "t");
+    assert!(html.contains("<div style=\"text-align:center\">"), "{html}");
+    assert!(html.contains("<h1>Welcome</h1>"));
+    assert!(html.contains("<img src=\"logo.png\""));
+    assert!(html.contains("</div>"));
+    assert!(!html.contains("MARKUP-ALIGN"));
+    assert!(!html.contains("<div align"));
+    assert!(
+        !to_html(
+            "# plain
+", "t"
+        )
+        .contains("<div")
+    );
+}
+
+#[test]
 fn api_rejects_stale_edits_and_undoes_in_one_step() {
     let mut e = Editor::from_markdown("one\n\ntwo\n");
     let r = e.revision;

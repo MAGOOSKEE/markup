@@ -55,13 +55,16 @@ pub struct Block {
     pub quote: u8,
     pub list: Option<ListAttr>,
     pub cells: Vec<RichText>,
+    /// Which side the block sits on. Only paragraphs, headings and pictures outside lists
+    /// and quotes can be aligned, so read it through `aligned`.
+    pub align: Align,
     /// Index of the source chunk this block was read from.
     pub origin: Option<usize>,
 }
 
 impl Block {
     pub fn new(kind: Kind, text: RichText) -> Self {
-        Self { kind, quote: 0, list: None, cells: vec![text], origin: None }
+        Self { kind, quote: 0, list: None, cells: vec![text], align: Align::None, origin: None }
     }
 
     pub fn paragraph() -> Self {
@@ -69,7 +72,23 @@ impl Block {
     }
 
     pub fn same(&self, other: &Block) -> bool {
-        self.kind == other.kind && self.quote == other.quote && self.list == other.list && self.cells == other.cells
+        self.kind == other.kind
+            && self.quote == other.quote
+            && self.list == other.list
+            && self.cells == other.cells
+            && self.aligned() == other.aligned()
+    }
+
+    /// Whether the block can be moved to one side of the page.
+    pub fn can_align(&self) -> bool {
+        self.quote == 0
+            && self.list.is_none()
+            && matches!(self.kind, Kind::Paragraph | Kind::Heading(_) | Kind::Image { .. })
+    }
+
+    /// The alignment that is in effect. Blocks that cannot be aligned are always `Align::None`.
+    pub fn aligned(&self) -> Align {
+        if self.can_align() { self.align } else { Align::None }
     }
 
     /// Blocks whose text cannot be typed into directly.

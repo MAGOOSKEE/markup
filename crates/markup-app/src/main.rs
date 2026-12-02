@@ -23,7 +23,7 @@ fn main() -> eframe::Result {
             .with_title("Markup")
             .with_icon(eframe::icon_data::from_png_bytes(icon).unwrap_or_default())
             .with_app_id("markup")
-            .with_inner_size([1180.0, 820.0])
+            .with_inner_size([1320.0, 820.0])
             .with_min_inner_size([640.0, 420.0])
             .with_drag_and_drop(true),
         ..Default::default()

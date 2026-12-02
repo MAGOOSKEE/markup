@@ -24,7 +24,14 @@ jobs:
       - name: Check the version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          test "v$version" = "$GITHUB_REF_NAME"
+          # A tag may add one letter to the version, as in v0.1.0a, for a named pre-release.
+          case "$GITHUB_REF_NAME" in
+            "v$version" | "v$version"[a-z]) ;;
+            *)
+              echo "The tag $GITHUB_REF_NAME does not match version $version."
+              exit 1
+              ;;
+          esac
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -35,7 +42,7 @@ jobs:
         run: |
           cd dist
           sha256sum Markup-* | tee SHA256SUMS.txt
-          test "$(ls Markup-* | wc -l)" -eq 3
+          test "$(ls Markup-* | wc -l)" -eq 4
           gh release create "$GITHUB_REF_NAME" ./* \
             --verify-tag \
             --title "Markup ${GITHUB_REF_NAME#v}" \

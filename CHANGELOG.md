@@ -1,11 +1,16 @@
-## Markup 0.1.0
+## Markup 0.1.0a
 
-The first release of Markup, a graphical Markdown editor.
+The first release of Markup, a graphical Markdown editor. Downloads are named with the program version, 0.1.0.
 
 ### Highlights
 
 * Edit a formatted page while the file stays plain Markdown
 * Headings, inline styles, links, lists, tasks, quotes, tables, code blocks and pictures
+* Align paragraphs, headings and pictures left, center or right
+* A welcome page on first launch, which you can open again from Help
+* Light, dark or follow the system theme, which changes while Markup is open
+* A settings window with the theme, font, size, zoom, typing behavior, outline and startup choices
+* A redesigned About window with the logo
 * Formatting as you type, a Markdown source view, and optional hover reveal
 * Unedited parts of a file are saved byte for byte
 * Outline, find and replace, light and dark themes, font choice and HTML export
@@ -16,7 +21,8 @@ The first release of Markup, a graphical Markdown editor.
 | Platform | File |
 | :-- | :-- |
 | macOS 11 or later, Intel and Apple silicon | `Markup-0.1.0-macos-universal.dmg` |
-| Windows 10 or later, 64-bit | `Markup-0.1.0-windows-x86_64.zip` |
+| Windows 10 or later, 64-bit, installer | `Markup-0.1.0-windows-x86_64-setup.exe` |
+| Windows 10 or later, 64-bit, no install | `Markup-0.1.0-windows-x86_64.zip` |
 | Linux, 64-bit | `Markup-0.1.0-linux-x86_64.tar.gz` |
 
 `SHA256SUMS.txt` lists a checksum for each file.

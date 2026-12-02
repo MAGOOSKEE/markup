@@ -32,22 +32,25 @@ pub fn parse(source: &str) -> Document {
 
     let arena = Arena::new();
     let root = parse_document(&arena, &text, &options());
-    let mut spans: Vec<(usize, usize, Option<Node>)> = Vec::new();
-    for node in root.children() {
-        let pos = node.data.borrow().sourcepos;
-        let start = pos.start.line.saturating_sub(1).min(lines.len());
-        let end = pos.end.line.clamp(start, lines.len());
-        spans.push((start, end, Some(node)));
+    // A span covers one top level node, or the nodes of one alignment wrapper.
+    // No nodes means the lines are kept as raw text.
+    let mut spans: Vec<(usize, usize, Vec<Node>)> = Vec::new();
+    for unit in units(root.children().collect()) {
+        let first = unit[0].data.borrow().sourcepos;
+        let last = unit[unit.len() - 1].data.borrow().sourcepos;
+        let start = first.start.line.saturating_sub(1).min(lines.len());
+        let end = last.end.line.clamp(start, lines.len());
+        spans.push((start, end, unit));
     }
     spans.sort_by_key(|s| (s.0, s.1));
 
     // Nodes that share lines are kept together as one raw chunk.
-    let mut merged: Vec<(usize, usize, Option<Node>)> = Vec::new();
+    let mut merged: Vec<(usize, usize, Vec<Node>)> = Vec::new();
     for span in spans {
         match merged.last_mut() {
             Some(last) if span.0 < last.1 => {
                 last.1 = last.1.max(span.1);
-                last.2 = None;
+                last.2.clear();
             }
             _ => merged.push(span),
         }
@@ -55,12 +58,12 @@ pub fn parse(source: &str) -> Document {
     // Non blank lines that no node covers, such as link definitions, are raw as well.
     let mut full = Vec::new();
     let mut at = 0;
-    for span in merged.into_iter().chain([(lines.len(), lines.len(), None)]) {
+    for span in merged.into_iter().chain([(lines.len(), lines.len(), Vec::new())]) {
         let blank = |i: &usize| lines[*i].trim().is_empty();
         let first = (at..span.0).find(|i| !blank(i));
         if let Some(first) = first {
             let last = (first..span.0).rev().find(|i| !blank(i)).unwrap_or(first);
-            full.push((first, last + 1, None));
+            full.push((first, last + 1, Vec::new()));
         }
         at = span.1;
         if span.0 < span.1 {
@@ -70,7 +73,7 @@ pub fn parse(source: &str) -> Document {
 
     let mut chunks = Vec::new();
     let lead = lines[..full.first().map_or(lines.len(), |s| s.0)].concat();
-    for (i, (start, end, node)) in full.iter().enumerate() {
+    for (i, (start, end, nodes)) in full.iter().enumerate() {
         let mut end = *end;
         while end > *start + 1 && lines[end - 1].trim().is_empty() {
             end -= 1;
@@ -83,9 +86,9 @@ pub fn parse(source: &str) -> Document {
         }
         let next = full.get(i + 1).map_or(lines.len(), |s| s.0);
         gap.push_str(&lines[end..next].concat());
-        let mut blocks = node
-            .filter(|_| !has_definition(&chunk))
-            .and_then(|n| convert(n).ok())
+        let mut blocks = Some(nodes)
+            .filter(|n| !n.is_empty() && !has_definition(&chunk))
+            .and_then(|n| convert_unit(n).ok())
             .filter(|b| !b.is_empty() && write::round_trips(b))
             .unwrap_or_else(|| vec![Block::new(Kind::Raw, RichText::plain(chunk.clone()))]);
         for b in &mut blocks {
@@ -105,13 +108,65 @@ pub(crate) fn read_blocks(source: &str) -> Option<Vec<Block>> {
     let arena = Arena::new();
     let root = parse_document(&arena, source, &options());
     let mut out = Vec::new();
-    for node in root.children() {
-        if matches!(node.data.borrow().value, NodeValue::FootnoteDefinition(_)) {
-            continue;
-        }
-        out.extend(convert(node).ok()?);
+    let nodes = root.children().filter(|n| !matches!(n.data.borrow().value, NodeValue::FootnoteDefinition(_)));
+    for unit in units(nodes.collect()) {
+        out.extend(convert_unit(&unit).ok()?);
     }
     Some(out)
+}
+
+/// The side named by the opening line of an alignment wrapper.
+fn wrapper_open(node: Node) -> Option<Align> {
+    let NodeValue::HtmlBlock(h) = &node.data.borrow().value else { return None };
+    match h.literal.trim() {
+        r#"<div align="left">"# => Some(Align::Left),
+        r#"<div align="center">"# => Some(Align::Center),
+        r#"<div align="right">"# => Some(Align::Right),
+        _ => None,
+    }
+}
+
+fn wrapper_close(node: Node) -> bool {
+    matches!(&node.data.borrow().value, NodeValue::HtmlBlock(h) if h.literal.trim() == "</div>")
+}
+
+/// Splits the top level nodes into units. An alignment wrapper and what it holds is one unit,
+/// but only when everything inside can be aligned. Any other wrapper stays raw HTML.
+fn units<'a>(nodes: Vec<Node<'a>>) -> Vec<Vec<Node<'a>>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < nodes.len() {
+        let close = wrapper_open(nodes[i]).and_then(|_| (i + 1..nodes.len()).find(|&j| wrapper_close(nodes[j])));
+        match close {
+            Some(j) if convert_unit(&nodes[i..=j]).is_ok() => {
+                out.push(nodes[i..=j].to_vec());
+                i = j + 1;
+            }
+            _ => {
+                out.push(vec![nodes[i]]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn convert_unit(unit: &[Node]) -> Res<Vec<Block>> {
+    if let [only] = unit {
+        return convert(only);
+    }
+    let [open, inner @ .., close] = unit else { return Err(Unsupported) };
+    let align = wrapper_open(open).filter(|_| wrapper_close(close) && !inner.is_empty()).ok_or(Unsupported)?;
+    let mut out = Vec::new();
+    for node in inner {
+        let mut got = convert(node)?;
+        match &mut got[..] {
+            [b] if b.can_align() => b.align = align,
+            _ => return Err(Unsupported),
+        }
+        out.append(&mut got);
+    }
+    Ok(out)
 }
 
 fn has_definition(chunk: &str) -> bool {
@@ -129,7 +184,7 @@ fn convert(node: Node) -> Res<Vec<Block>> {
 
 fn block<'a>(node: Node<'a>, quote: u8, out: &mut Vec<Block>) -> Res<()> {
     let value = node.data.borrow().value.clone();
-    let mut push = |kind, cells| out.push(Block { kind, quote, list: None, cells, origin: None });
+    let mut push = |kind, cells| out.push(Block { kind, quote, list: None, cells, align: Align::None, origin: None });
     match value {
         NodeValue::Paragraph => {
             let kids: Vec<Node> = node.children().collect();

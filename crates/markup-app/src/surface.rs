@@ -95,6 +95,8 @@ struct Placed {
 
 const PAGE: f32 = 820.0;
 const MARGIN: f32 = 76.0;
+/// The address of the icon built into the program, used by the welcome page.
+const BUILTIN_ICON: &str = "markup:icon";
 
 impl Surface {
     pub fn focus(&mut self) {
@@ -144,7 +146,14 @@ impl Surface {
                 Some(l) if l.key == key && Arc::ptr_eq(&l.block, &b) && !matches!(b.kind, Kind::Image { .. }) => l,
                 _ => self.lay_out(ui, &b, key, (text_w - left).max(60.0), base, view),
             };
-            placed.push(Placed { top: y, left, height: laid.size.y });
+            // Pictures are moved as a whole. Text is aligned line by line inside its own layout.
+            let room = (text_w - left).max(60.0);
+            let shift = match (&laid.block.kind, laid.block.aligned()) {
+                (Kind::Image { .. }, markup_core::Align::Center) => (room - laid.size.x) / 2.0,
+                (Kind::Image { .. }, markup_core::Align::Right) => room - laid.size.x,
+                _ => 0.0,
+            };
+            placed.push(Placed { top: y, left: left + shift.max(0.0), height: laid.size.y });
             y += laid.size.y;
             ordered.push(laid);
         }
@@ -428,10 +437,21 @@ impl Surface {
                     Kind::Heading(n) if reveal => format!("{} ", "#".repeat(n as usize)),
                     _ => String::new(),
                 };
-                let (g, map, decor) = make(&b.cells[0], width, base * scale, bold, Align::LEFT, reveal, &prefix);
+                // With a side chosen the rows are placed around the anchor, which is where the cell starts.
+                let (halign, anchor) = match b.aligned() {
+                    markup_core::Align::Center => (Align::Center, width / 2.0),
+                    markup_core::Align::Right => (Align::RIGHT, width),
+                    _ => (Align::LEFT, 0.0),
+                };
+                let (g, map, decor) = make(&b.cells[0], width, base * scale, bold, halign, reveal, &prefix);
                 let h = g.size().y;
                 let under = if b.kind == Kind::Heading(1) || b.kind == Kind::Heading(2) { base * 0.35 } else { 0.0 };
-                cells.push(Cell { rect: Rect::from_min_size(Pos2::ZERO, vec2(width, h)), galley: g, map, decor });
+                cells.push(Cell {
+                    rect: Rect::from_min_size(pos2(anchor, 0.0), vec2(width, h)),
+                    galley: g,
+                    map,
+                    decor,
+                });
                 vec2(width, h + under)
             }
         };
@@ -439,21 +459,27 @@ impl Surface {
     }
 
     fn picture(&mut self, ui: &Ui, url: &str, folder: Option<&Path>) -> Option<&Picture> {
-        // Pictures are only read from disk. Nothing is fetched from the network.
-        if url.contains("://") || url.starts_with("data:") || url.starts_with("//") {
+        // Pictures are only read from disk, apart from the icon the welcome page shows.
+        // Nothing is fetched from the network.
+        let builtin = url == BUILTIN_ICON;
+        if !builtin && (url.contains("://") || url.starts_with("data:") || url.starts_with("//")) {
             return None;
         }
         let path = PathBuf::from(url.replace("%20", " "));
-        let path = if path.is_absolute() { path } else { folder?.join(path) };
+        let path = if builtin || path.is_absolute() { path } else { folder?.join(path) };
         if !self.pictures.contains_key(&path) {
             let load = || {
-                let mut reader = image::ImageReader::open(&path).ok()?.with_guessed_format().ok()?;
-                let mut limits = image::Limits::default();
-                limits.max_image_width = Some(12_000);
-                limits.max_image_height = Some(12_000);
-                limits.max_alloc = Some(256 * 1024 * 1024);
-                reader.limits(limits);
-                let mut img = reader.decode().ok()?;
+                let mut img = if builtin {
+                    image::load_from_memory(include_bytes!("../../../assets/icons/app.png")).ok()?.thumbnail(128, 128)
+                } else {
+                    let mut reader = image::ImageReader::open(&path).ok()?.with_guessed_format().ok()?;
+                    let mut limits = image::Limits::default();
+                    limits.max_image_width = Some(12_000);
+                    limits.max_image_height = Some(12_000);
+                    limits.max_alloc = Some(256 * 1024 * 1024);
+                    reader.limits(limits);
+                    reader.decode().ok()?
+                };
                 if img.width() > 2048 || img.height() > 2048 {
                     img = img.thumbnail(2048, 2048);
                 }
@@ -641,6 +667,9 @@ fn shortcut(key: Key, m: Modifiers) -> Option<Command> {
         (Key::Num9, true) => Command::Tasks,
         (Key::Q, true) => Command::Quote,
         (Key::K, true) => Command::Code,
+        (Key::L, true) => Command::AlignBlock(markup_core::Align::Left),
+        (Key::E, true) => Command::AlignBlock(markup_core::Align::Center),
+        (Key::R, true) => Command::AlignBlock(markup_core::Align::Right),
         (Key::CloseBracket, _) => Command::Indent,
         (Key::OpenBracket, _) => Command::Outdent,
         _ => return None,

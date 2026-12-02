@@ -35,8 +35,14 @@ pub enum Command {
     Indent,
     Outdent,
     Rule,
-    Table { rows: usize, cols: usize },
-    Image { url: String, alt: String },
+    Table {
+        rows: usize,
+        cols: usize,
+    },
+    Image {
+        url: String,
+        alt: String,
+    },
     Link(Option<String>),
     RowAbove,
     RowBelow,
@@ -46,6 +52,8 @@ pub enum Command {
     DeleteColumn,
     AlignColumn(Align),
     DeleteTable,
+    /// Moves paragraphs, headings and pictures to a side. `Align::Left` is the default side.
+    AlignBlock(Align),
 }
 
 #[derive(Clone)]
@@ -63,6 +71,8 @@ pub struct Editor {
     pub pending: Option<Style>,
     /// Increases with every change, including undo and redo.
     pub revision: u64,
+    /// Whether typing Markdown, such as `## ` or `**bold**`, turns into formatting.
+    pub autoformat: bool,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     saved: Document,
@@ -87,6 +97,7 @@ impl Editor {
             head: Pos::default(),
             pending: None,
             revision: 0,
+            autoformat: true,
             undo: Vec::new(),
             redo: Vec::new(),
             saved,
@@ -362,7 +373,7 @@ impl Editor {
         let n = text.chars().count();
         self.collapse(Pos { off: off + n, ..self.head });
         self.touch();
-        if !literal && n == 1 && !style.code {
+        if self.autoformat && !literal && n == 1 && !style.code {
             self.autoformat(text.chars().next().unwrap_or(' '));
         }
         self.typing_at = Some(self.head);
@@ -470,8 +481,12 @@ impl Editor {
         b.cells[0].remove(0..skip);
         match act {
             Act::Heading(n) => b.kind = Kind::Heading(n),
-            Act::Quote => b.quote += 1,
+            Act::Quote => {
+                b.quote += 1;
+                b.align = Align::None;
+            }
             Act::List(marker) => {
+                b.align = Align::None;
                 let depth = in_list.map_or(0, |l| l.depth);
                 b.list = Some(ListAttr { depth, marker, tight: true });
             }
@@ -842,7 +857,16 @@ impl Editor {
                 self.paragraph_after(self.head.block);
             }
             let Pos { block, cell, off } = self.head;
-            self.edit(block).cells[cell].insert_rich(off, &text);
+            // An empty paragraph takes the side of the text pasted into it.
+            let here = &self.doc.blocks[block];
+            let side = (here.kind == Kind::Paragraph && here.can_align() && here.cells[0].is_empty())
+                .then(|| blocks[0].aligned())
+                .filter(|_| blocks.len() == 1);
+            let target = self.edit(block);
+            target.cells[cell].insert_rich(off, &text);
+            if let Some(side) = side {
+                target.align = side;
+            }
             return self.collapse(Pos::new(block, cell, off + text.len()));
         }
         let Pos { block, off, .. } = self.head;
@@ -893,6 +917,15 @@ impl Editor {
         style
     }
 
+    /// The side the block at the caret is on, for showing the current choice.
+    pub fn block_align(&self) -> Align {
+        let b = &self.doc.blocks[self.head.block];
+        match &b.kind {
+            Kind::Table { aligns } => aligns.get(self.head.cell % aligns.len().max(1)).copied().unwrap_or(Align::None),
+            _ => b.aligned(),
+        }
+    }
+
     pub fn link_here(&self) -> Option<Link> {
         let (a, _) = self.range();
         self.doc.blocks[a.block].cells[a.cell].link_at(a.off).map(|(_, l)| l)
@@ -920,6 +953,18 @@ impl Editor {
                     }
                 }
             }
+            // In a table the buttons move the column under the caret.
+            Command::AlignBlock(a) if matches!(self.doc.blocks[self.head.block].kind, Kind::Table { .. }) => {
+                self.edit_table(Command::AlignColumn(a))
+            }
+            Command::AlignBlock(a) => {
+                let align = if a == Align::Left { Align::None } else { a };
+                for i in span {
+                    if self.doc.blocks[i].can_align() && self.doc.blocks[i].align != align {
+                        self.edit(i).align = align;
+                    }
+                }
+            }
             Command::Paragraph => self.each_text(span, |b| b.kind = Kind::Paragraph),
             Command::Heading(n) => self.each_text(span, |b| {
                 b.kind = if b.kind == Kind::Heading(n) { Kind::Paragraph } else { Kind::Heading(n) };
@@ -936,7 +981,9 @@ impl Editor {
                 let on = self.doc.blocks[a.block].quote > 0;
                 for i in span {
                     if self.doc.blocks[i].kind != Kind::Raw {
-                        self.edit(i).quote = if on { 0 } else { 1 };
+                        let e = self.edit(i);
+                        e.quote = if on { 0 } else { 1 };
+                        e.align = Align::None;
                     }
                 }
             }
@@ -1042,6 +1089,7 @@ impl Editor {
                 b.list = None;
             } else {
                 b.kind = Kind::Paragraph;
+                b.align = Align::None;
                 let (depth, tight) = b.list.map_or((0, true), |l| (l.depth, l.tight));
                 b.list = Some(ListAttr { depth, marker, tight });
             }

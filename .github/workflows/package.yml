@@ -62,6 +62,9 @@ jobs:
         run: |
           sh ${{ matrix.script }}
           ls -l dist
+      - name: Check the Windows installer
+        if: runner.os == 'Windows'
+        run: test -f dist/Markup-*-windows-x86_64-setup.exe
       - name: Check the Windows icon
         if: runner.os == 'Windows'
         shell: pwsh

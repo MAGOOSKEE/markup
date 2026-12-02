@@ -2,7 +2,7 @@
 
 use crate::control::Control;
 use crate::session::{Session, write_file};
-use crate::settings::Settings;
+use crate::settings::{Settings, ThemeMode};
 use crate::surface::{Surface, View};
 use crate::{icons, theme};
 use eframe::egui::{
@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 #[derive(Clone, PartialEq)]
 enum Next {
     New,
+    Welcome,
     Open(Option<PathBuf>),
     Quit,
 }
@@ -26,6 +27,7 @@ enum Dialog {
     Link { url: String, existing: bool },
     Ai,
     About,
+    Settings,
     Shortcuts,
     Message(String),
 }
@@ -56,6 +58,9 @@ pub struct App {
     session: Arc<Mutex<Session>>,
     settings: Settings,
     stored: Settings,
+    /// Whether dark colors are in use right now, after asking the system if needed.
+    dark: bool,
+    about_mark: Option<egui::TextureHandle>,
     surface: Surface,
     find: Find,
     source: Source,
@@ -76,6 +81,7 @@ const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O)
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 const SAVE_AS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
 const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+const SETTINGS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 const SOURCE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Slash);
 const OUTLINE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::O);
 
@@ -85,16 +91,27 @@ fn lock(session: &Arc<Mutex<Session>>) -> MutexGuard<'_, Session> {
 
 impl App {
     pub fn new(ctx: &egui::Context, file: Option<PathBuf>) -> Self {
-        Self::with_settings(ctx, file, Settings::load())
+        let settings = Settings::load();
+        // New users see the welcome page once, unless they started by opening a file.
+        let first_run = file.is_none() && !settings.welcomed;
+        let mut app = Self::with_settings(ctx, file, settings);
+        if first_run {
+            app.replace(Session::welcome());
+            app.settings.welcomed = true;
+        }
+        app
     }
 
     pub fn with_settings(ctx: &egui::Context, file: Option<PathBuf>, settings: Settings) -> Self {
-        theme::apply(ctx, settings.dark);
+        let dark = settings.theme.is_dark(ctx.system_theme());
+        theme::apply(ctx, dark);
         let real_italic = theme::install_fonts(ctx, theme::load_faces(&settings.font));
         let mut app = Self {
             session: Arc::default(),
             stored: settings.clone(),
             settings,
+            dark,
+            about_mark: None,
             surface: Surface::default(),
             find: Find::default(),
             source: Source::default(),
@@ -150,6 +167,7 @@ impl App {
     fn proceed(&mut self, next: Next, ctx: &egui::Context) {
         match next {
             Next::New => self.replace(Session::default()),
+            Next::Welcome => self.replace(Session::welcome()),
             Next::Open(Some(path)) => self.load(&path),
             Next::Open(None) => {
                 let picked = rfd::FileDialog::new()
@@ -310,6 +328,8 @@ impl App {
             self.open_find();
         } else if hit(&SOURCE) {
             self.toggle_source();
+        } else if hit(&SETTINGS) {
+            self.dialog = Some(Dialog::Settings);
         }
         let zoom = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
         if hit(&zoom(Key::Plus)) || hit(&zoom(Key::Equals)) {
@@ -375,6 +395,9 @@ impl App {
                     self.export_html();
                 }
                 ui.separator();
+                if item(ui, "Settings…", Some(&SETTINGS)) {
+                    self.dialog = Some(Dialog::Settings);
+                }
                 if item(ui, "Quit", None) {
                     self.guard(Next::Quit, &ctx);
                 }
@@ -440,6 +463,17 @@ impl App {
                         self.run(command);
                     }
                 }
+                ui.separator();
+                let entries = [
+                    ("Align left", Command::AlignBlock(core::Align::Left)),
+                    ("Center", Command::AlignBlock(core::Align::Center)),
+                    ("Align right", Command::AlignBlock(core::Align::Right)),
+                ];
+                for (name, command) in entries {
+                    if item(ui, name, None) {
+                        self.run(command);
+                    }
+                }
             });
             ui.menu_button("View", |ui| {
                 ui.set_min_width(230.0);
@@ -449,7 +483,13 @@ impl App {
                 }
                 ui.checkbox(&mut self.settings.hover_reveal, "Reveal Markdown on hover");
                 ui.checkbox(&mut self.settings.outline, "Outline");
-                ui.checkbox(&mut self.settings.dark, "Dark theme");
+                ui.menu_button("Theme", |ui| {
+                    for mode in ThemeMode::ALL {
+                        if ui.radio_value(&mut self.settings.theme, mode, mode.label()).clicked() {
+                            ui.close();
+                        }
+                    }
+                });
             });
             ui.menu_button("AI", |ui| {
                 if item(ui, "AI access…", None) {
@@ -458,6 +498,9 @@ impl App {
             });
             ui.menu_button("Help", |ui| {
                 ui.set_min_width(170.0);
+                if item(ui, "Welcome", None) {
+                    self.guard(Next::Welcome, &ctx);
+                }
                 if item(ui, "Keyboard shortcuts", None) {
                     self.dialog = Some(Dialog::Shortcuts);
                 }
@@ -469,12 +512,12 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
-        let (style, block, undo, redo, in_table, link) = {
+        let (style, block, undo, redo, in_table, link, side) = {
             let s = lock(&self.session);
             let e = &s.editor;
             let b = e.doc.blocks[e.head.block].clone();
             let table = matches!(b.kind, Kind::Table { .. });
-            (e.current_style(), b, e.can_undo(), e.can_redo(), table, e.link_here().is_some())
+            (e.current_style(), b, e.can_undo(), e.can_redo(), table, e.link_here().is_some(), e.block_align())
         };
         let page = !self.source.open;
         ui.spacing_mut().item_spacing.x = 1.0;
@@ -585,6 +628,10 @@ impl App {
             }
             divider(ui);
 
+            // Tables move one column at a time, other blocks as a whole.
+            self.align_menu(ui, side, page && (block.can_align() || in_table));
+            divider(ui);
+
             self.table_picker(ui, page && !in_table);
             if tool(ui, icons::IMAGE, "Image", page, None) {
                 self.insert_image();
@@ -607,9 +654,13 @@ impl App {
             if tool(ui, icons::OUTLINE, "Outline", true, self.settings.outline) {
                 self.settings.outline = !self.settings.outline;
             }
-            let theme_icon = if self.settings.dark { icons::LIGHT } else { icons::DARK };
-            if tool(ui, theme_icon, "Switch theme", true, None) {
-                self.settings.dark = !self.settings.dark;
+            let (theme_icon, theme_tip) = match self.settings.theme {
+                ThemeMode::System => (icons::THEME_AUTO, "Theme: follows the system. Click for light"),
+                ThemeMode::Light => (icons::LIGHT, "Theme: light. Click for dark"),
+                ThemeMode::Dark => (icons::DARK, "Theme: dark. Click to follow the system"),
+            };
+            if tool(ui, theme_icon, theme_tip, true, None) {
+                self.settings.theme = self.settings.theme.next();
             }
             if tool(ui, icons::AI, "AI access", true, self.control.is_some()) {
                 self.dialog = Some(Dialog::Ai);
@@ -626,9 +677,6 @@ impl App {
                     ("Column left", Command::ColumnLeft),
                     ("Column right", Command::ColumnRight),
                     ("Delete column", Command::DeleteColumn),
-                    ("Align left", Command::AlignColumn(core::Align::Left)),
-                    ("Center", Command::AlignColumn(core::Align::Center)),
-                    ("Align right", Command::AlignColumn(core::Align::Right)),
                     ("Delete table", Command::DeleteTable),
                 ] {
                     if ui.add(Button::new(RichText::new(name).small()).frame(false)).clicked() {
@@ -695,7 +743,7 @@ impl App {
                     (rows, cols) = (rows.clamp(1, 8), cols.clamp(1, 8));
                     self.grid = (rows, cols);
                 }
-                let pal = theme::palette(self.settings.dark);
+                let pal = theme::palette(self.dark);
                 for row in 0..8 {
                     for col in 0..8 {
                         let min = rect.min + vec2(col as f32 * cell, row as f32 * cell);
@@ -717,6 +765,49 @@ impl App {
         if let Some((rows, cols)) = chosen {
             self.grid = (0, 0);
             self.run(Command::Table { rows, cols });
+        }
+    }
+
+    /// One toolbar button that shows the current side and opens the three choices.
+    fn align_menu(&mut self, ui: &mut Ui, side: core::Align, enabled: bool) {
+        let mut chosen = None;
+        let current = match side {
+            core::Align::Center => icons::ALIGN_CENTER,
+            core::Align::Right => icons::ALIGN_RIGHT,
+            _ => icons::ALIGN_LEFT,
+        };
+        ui.add_enabled_ui(enabled, |ui| {
+            let (response, _) =
+                egui::containers::menu::MenuButton::from_button(icon_button(current, false, ui)).ui(ui, |ui| {
+                    let keys = Modifiers::COMMAND | Modifiers::SHIFT;
+                    let left = matches!(side, core::Align::None | core::Align::Left);
+                    for (icon, name, to, key, on) in [
+                        (icons::ALIGN_LEFT, "Align left", core::Align::Left, Key::L, left),
+                        (icons::ALIGN_CENTER, "Center", core::Align::Center, Key::E, side == core::Align::Center),
+                        (icons::ALIGN_RIGHT, "Align right", core::Align::Right, Key::R, side == core::Align::Right),
+                    ] {
+                        let color = ui.visuals().text_color();
+                        let mut label = egui::text::LayoutJob::default();
+                        let glyph = egui::TextFormat::simple(FontId::new(18.0, theme::family("icons")), color);
+                        label.append(icon, 0.0, glyph);
+                        label.append(
+                            &format!("  {name}"),
+                            0.0,
+                            egui::TextFormat::simple(FontId::proportional(14.0), color),
+                        );
+                        let hint = ui.ctx().format_shortcut(&KeyboardShortcut::new(keys, key));
+                        let button = Button::selectable(on, label).shortcut_text(hint);
+                        if ui.add(button).clicked() {
+                            chosen = Some(to);
+                            ui.close();
+                        }
+                    }
+                });
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Alignment"));
+            response.on_hover_text("Alignment");
+        });
+        if let Some(to) = chosen {
+            self.run(Command::AlignBlock(to));
         }
     }
 
@@ -858,7 +949,7 @@ impl App {
         }
         let size = self.settings.size * 0.9 * self.settings.zoom;
         let width = (820.0 * self.settings.zoom).min(ui.available_width() - 24.0);
-        let pal = theme::palette(self.settings.dark);
+        let pal = theme::palette(self.dark);
         ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.add_space((ui.available_width() - width) / 2.0);
@@ -884,7 +975,7 @@ impl App {
         let mut s = lock(&self.session);
         let folder = s.path.as_ref().and_then(|p| p.parent().map(Path::to_owned));
         let view = View {
-            palette: theme::palette(self.settings.dark),
+            palette: theme::palette(self.dark),
             size: self.settings.size,
             zoom: self.settings.zoom,
             real_italic: self.real_italic,
@@ -912,11 +1003,16 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.dialog.take() else { return };
+        if matches!(dialog, Dialog::About) && self.about_mark.is_none() {
+            self.about_mark = load_mark(ctx);
+        }
         let mut keep = true;
         let mut after: Option<After> = None;
         let response = egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
             ui.set_width(match dialog {
                 Dialog::Ai | Dialog::Shortcuts => 520.0,
+                Dialog::Settings => 540.0,
+                Dialog::About => 420.0,
                 _ => 380.0,
             });
             match &mut dialog {
@@ -967,7 +1063,8 @@ impl App {
                 }
                 Dialog::Link { url, existing } => {
                     ui.heading("Link");
-                    let edit = ui.add(egui::TextEdit::singleline(url).desired_width(f32::INFINITY).hint_text("Address"));
+                    let edit =
+                        ui.add(egui::TextEdit::singleline(url).desired_width(f32::INFINITY).hint_text("Address"));
                     if !edit.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         keep = false;
                         let url = url.clone();
@@ -1015,7 +1112,12 @@ impl App {
                         .unwrap_or_else(|| "markup-mcp".into());
                     let config = serde_json::json!({ "mcpServers": { "markup": { "command": server } } });
                     let mut text = serde_json::to_string_pretty(&config).unwrap_or_default();
-                    ui.add(egui::TextEdit::multiline(&mut text.as_str()).code_editor().desired_rows(7).desired_width(f32::INFINITY));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text.as_str())
+                            .code_editor()
+                            .desired_rows(7)
+                            .desired_width(f32::INFINITY),
+                    );
                     buttons(ui, |ui| {
                         if primary(ui, "Done").clicked() {
                             keep = false;
@@ -1026,13 +1128,125 @@ impl App {
                     });
                 }
                 Dialog::About => {
-                    ui.heading("Markup");
-                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                    ui.label("A graphical Markdown editor.");
-                    ui.label(RichText::new("PolyForm Noncommercial License 1.0.0. Lexend is used under the SIL Open Font License and Material Icons under the Apache License 2.0.").small().weak());
+                    let accent = theme::palette(self.dark).accent;
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(10.0);
+                        if let Some(mark) = &self.about_mark {
+                            // The picture is drawn at twice its size on screen, so it stays sharp.
+                            ui.add(egui::Image::new(mark).fit_to_exact_size(mark.size_vec2() / 2.0).tint(accent));
+                        }
+                        ui.add_space(14.0);
+                        ui.label(RichText::new("Markup").font(FontId::new(32.0, theme::family("semibold"))));
+                        ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).weak());
+                        ui.add_space(8.0);
+                        ui.label("Write Markdown the way you write a document.");
+                    });
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let system = match std::env::consts::OS {
+                        "windows" => "Windows",
+                        "macos" => "macOS",
+                        "linux" => "Linux",
+                        other => other,
+                    };
+                    let rows = [
+                        ("License", "PolyForm Noncommercial 1.0.0".to_owned()),
+                        ("Built with", "Rust and egui".to_owned()),
+                        ("Page font", "Lexend, SIL Open Font License".to_owned()),
+                        ("Icons", "Material Icons, Apache License 2.0".to_owned()),
+                        ("System", format!("{system}, {}", std::env::consts::ARCH)),
+                    ];
+                    egui::Grid::new("about").num_columns(2).spacing([22.0, 6.0]).show(ui, |ui| {
+                        for (what, value) in rows {
+                            ui.label(RichText::new(what).weak());
+                            ui.label(value);
+                            ui.end_row();
+                        }
+                    });
                     buttons(ui, |ui| {
                         if primary(ui, "Close").clicked() {
                             keep = false;
+                        }
+                        if ui.button("Project page").clicked() {
+                            let _ = open::that_detached("https://github.com/MAGOOSKEE/markup");
+                        }
+                    });
+                }
+                Dialog::Settings => {
+                    ui.heading("Settings");
+                    section(ui, "Appearance");
+                    egui::Grid::new("settings-appearance").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
+                        ui.label("Theme");
+                        ui.horizontal(|ui| {
+                            for mode in ThemeMode::ALL {
+                                ui.selectable_value(&mut self.settings.theme, mode, mode.label());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Page font");
+                        self.font_picker(ui);
+                        ui.end_row();
+                        ui.label("Text size");
+                        ui.add(
+                            egui::DragValue::new(&mut self.settings.size)
+                                .range(10.0..=32.0)
+                                .speed(0.1)
+                                .fixed_decimals(0),
+                        );
+                        ui.end_row();
+                        ui.label("Page zoom");
+                        let mut percent = (self.settings.zoom * 100.0).round();
+                        if ui.add(egui::Slider::new(&mut percent, 50.0..=250.0).suffix("%").step_by(5.0)).changed() {
+                            self.settings.zoom = percent / 100.0;
+                        }
+                        ui.end_row();
+                    });
+                    ui.label(RichText::new("System follows the light or dark choice of your computer.").small().weak());
+
+                    section(ui, "Editing");
+                    ui.checkbox(&mut self.settings.autoformat, "Turn typed Markdown into formatting");
+                    ui.label(
+                        RichText::new(
+                            "For example, ## at the start of a line makes a heading and **bold** makes bold text.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                    ui.checkbox(&mut self.settings.hover_reveal, "Show Markdown marks when the pointer is over a line");
+
+                    section(ui, "Window");
+                    ui.checkbox(&mut self.settings.outline, "Show the outline");
+
+                    section(ui, "Files and startup");
+                    let mut again = !self.settings.welcomed;
+                    if ui.checkbox(&mut again, "Show the welcome page the next time Markup starts").changed() {
+                        self.settings.welcomed = !again;
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let any = !self.settings.recent.is_empty();
+                        if ui.add_enabled(any, Button::new("Clear recent files")).clicked() {
+                            self.settings.recent.clear();
+                        }
+                        if ui.button("AI access…").clicked() {
+                            keep = false;
+                            after = Some(Box::new(|app| app.dialog = Some(Dialog::Ai)));
+                        }
+                    });
+                    buttons(ui, |ui| {
+                        if primary(ui, "Done").clicked() {
+                            keep = false;
+                        }
+                        if ui.button("Restore defaults").clicked() {
+                            let kept = self.settings.clone();
+                            self.settings = Settings {
+                                recent: kept.recent,
+                                ai_access: kept.ai_access,
+                                welcomed: kept.welcomed,
+                                ..Settings::default()
+                            };
+                            self.set_font(ctx, theme::DEFAULT_FONT);
                         }
                     });
                 }
@@ -1047,6 +1261,8 @@ impl App {
                         ("Paragraph, headings 1 to 6", "0, 1 to 6"),
                         ("Numbered, bulleted, task list", "Shift 7, 8, 9"),
                         ("Quote, code block", "Shift Q, Shift K"),
+                        ("Settings", ","),
+                        ("Align left, center, right", "Shift L, E, R"),
                         ("Indent, outdent", "], ["),
                         ("Leave a code block or table", "Enter"),
                         ("Find and replace", "F"),
@@ -1096,6 +1312,13 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // The system can change its mind while the program runs, so this is checked every frame.
+        let dark = self.settings.theme.is_dark(ctx.system_theme());
+        if dark != self.dark {
+            self.dark = dark;
+            theme::apply(&ctx, dark);
+        }
+        lock(&self.session).editor.autoformat = self.settings.autoformat;
         self.shortcuts(&ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && lock(&self.session).is_dirty() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -1114,7 +1337,7 @@ impl eframe::App for App {
             self.refresh_hits();
         }
 
-        let pal = theme::palette(self.settings.dark);
+        let pal = theme::palette(self.dark);
         let bar = |m: Margin| Frame::new().fill(pal.chrome).inner_margin(m);
         egui::Panel::top("menu").frame(bar(Margin::symmetric(8, 3))).show(ui, |ui| self.menu(ui));
         egui::Panel::top("tools").frame(bar(Margin::symmetric(8, 5))).show(ui, |ui| self.toolbar(ui));
@@ -1145,9 +1368,6 @@ impl eframe::App for App {
         if title != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.title = title;
-        }
-        if self.settings.dark != self.stored.dark {
-            theme::apply(&ctx, self.settings.dark);
         }
         if self.settings != self.stored && !ctx.input(|i| i.pointer.any_down()) {
             self.settings.store();
@@ -1188,6 +1408,22 @@ fn divider(ui: &mut Ui) {
     ui.add_space(3.0);
 }
 
+/// A small heading that starts a group of choices.
+fn section(ui: &mut Ui, name: &str) {
+    ui.add_space(12.0);
+    ui.label(RichText::new(name.to_uppercase()).small().weak());
+    ui.add_space(2.0);
+}
+
+/// The logo mark as a white shape on a clear background, tinted when it is drawn.
+fn load_mark(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let image = image::load_from_memory(include_bytes!("../../../assets/icons/mark.png")).ok()?;
+    let image = image.resize(264, 264, image::imageops::FilterType::Lanczos3).to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &image);
+    Some(ctx.load_texture("markup-mark", pixels, egui::TextureOptions::LINEAR))
+}
+
 fn buttons(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.add_space(12.0);
     ui.with_layout(Layout::right_to_left(Align::Center), add);
@@ -1217,6 +1453,14 @@ mod tests {
 
     fn text(h: &Harness<'static, App>) -> String {
         lock(&h.state().session).editor.markdown()
+    }
+
+    /// Opens the alignment dropdown and picks one of its entries.
+    fn choose(h: &mut Harness<'static, App>, name: &str) {
+        h.get_by_label("Alignment").click();
+        h.run_steps(3);
+        h.get_by_label_contains(name).click();
+        h.run_steps(3);
     }
 
     fn type_text(h: &mut Harness<'static, App>, s: &str) {
@@ -1255,10 +1499,143 @@ mod tests {
     }
 
     #[test]
+    fn alignment_buttons_and_shortcuts_move_text_and_pictures() {
+        let settings = Settings { outline: false, ..Settings::default() };
+        let mut h = window("some words\n\n![i](none.png)\n", settings);
+        let left = |h: &Harness<'static, App>, block| h.state().surface.caret_of(Pos::new(block, 0, 0)).left();
+        let (text_start, picture_start) = (left(&h, 0), left(&h, 1));
+        lock(&h.state().session).editor.collapse(Pos::new(0, 0, 0));
+        h.run_steps(2);
+
+        choose(&mut h, "Center");
+        assert_eq!(text(&h), "<div align=\"center\">\n\nsome words\n\n</div>\n\n![i](none.png)\n");
+        let centered = left(&h, 0);
+        assert!(centered > text_start + 100.0, "{centered} {text_start}");
+
+        choose(&mut h, "Align right");
+        assert!(text(&h).starts_with("<div align=\"right\">"));
+        assert!(left(&h, 0) > centered + 50.0);
+        assert!(lock(&h.state().session).editor.doc.blocks[0].aligned() == core::Align::Right);
+
+        choose(&mut h, "Align left");
+        assert_eq!(text(&h), "some words\n\n![i](none.png)\n");
+        assert_eq!(left(&h, 0), text_start);
+
+        // The shortcuts do the same, and pictures move as a whole.
+        let both = Modifiers::COMMAND | Modifiers::SHIFT;
+        h.key_press_modifiers(both, Key::E);
+        h.run_steps(3);
+        assert!(text(&h).starts_with("<div align=\"center\">"));
+        h.key_press_modifiers(both, Key::L);
+        h.run_steps(3);
+        lock(&h.state().session).editor.collapse(Pos::new(1, 0, 0));
+        h.run_steps(2);
+        h.key_press_modifiers(both, Key::R);
+        h.run_steps(3);
+        assert_eq!(text(&h), "some words\n\n<div align=\"right\">\n\n![i](none.png)\n\n</div>\n");
+        assert!(left(&h, 1) > picture_start + 100.0);
+    }
+
+    #[test]
+    fn alignment_buttons_follow_the_caret() {
+        let mut h = window("one\n\n- item\n\n| a | b |\n|:--|--:|\n| 1 | 2 |\n", Settings::default());
+        let at = |h: &mut Harness<'static, App>, pos: Pos| {
+            lock(&h.state().session).editor.collapse(pos);
+            h.run_steps(3);
+        };
+        // A list item cannot be aligned, so the button is off and does nothing.
+        at(&mut h, Pos::new(1, 0, 1));
+        let before = text(&h);
+        h.get_by_label("Alignment").click();
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("Center").is_none(), "the dropdown is disabled");
+        assert_eq!(text(&h), before);
+        // In a table the buttons move the column under the caret.
+        at(&mut h, Pos::new(2, 0, 0));
+        choose(&mut h, "Center");
+        assert!(text(&h).contains("| :-: |"), "{}", text(&h));
+    }
+
+    #[test]
+    fn the_welcome_page_is_fully_modelled_and_replaces_the_document() {
+        let page = Session::welcome();
+        let doc = &page.editor.doc;
+        assert!(doc.blocks.iter().all(|b| b.kind != Kind::Raw), "every part of the page is shown as formatted text");
+        assert!(doc.blocks.iter().any(|b| b.aligned() == core::Align::Center));
+        assert!(doc.blocks.iter().any(|b| matches!(b.kind, Kind::Table { .. })));
+        assert_eq!(page.editor.markdown(), include_str!("../../../assets/welcome.md"));
+        assert!(page.path.is_none());
+
+        let mut h = window(
+            "# Mine
+",
+            Settings::default(),
+        );
+        let ctx = h.ctx.clone();
+        h.state_mut().proceed(Next::Welcome, &ctx);
+        h.run_steps(6);
+        assert!(text(&h).starts_with("<div align=\"center\">"));
+        assert!(!lock(&h.state().session).is_dirty());
+        // The built in icon loads without any file.
+        assert!(h.state().surface.galleys().len() > 5);
+    }
+
+    #[test]
+    fn the_theme_follows_the_system_unless_chosen() {
+        let mut h = window("text\n", Settings::default());
+        h.input_mut().system_theme = Some(egui::Theme::Dark);
+        h.run_steps(3);
+        assert!(h.state().dark, "dark when the system is dark");
+        h.input_mut().system_theme = Some(egui::Theme::Light);
+        h.run_steps(3);
+        assert!(!h.state().dark, "light again when the system changes");
+        h.state_mut().settings.theme = ThemeMode::Dark;
+        h.run_steps(3);
+        assert!(h.state().dark, "a choice wins over the system");
+        h.input_mut().system_theme = Some(egui::Theme::Dark);
+        h.state_mut().settings.theme = ThemeMode::Light;
+        h.run_steps(3);
+        assert!(!h.state().dark);
+    }
+
+    #[test]
+    fn the_settings_window_changes_behavior() {
+        let mut h = window("", Settings::default());
+        h.state_mut().dialog = Some(Dialog::Settings);
+        h.run_steps(4);
+        h.get_by_label("Dark").click();
+        h.run_steps(3);
+        assert_eq!(h.state().settings.theme, ThemeMode::Dark);
+        assert!(h.state().dark);
+        h.get_by_label("Turn typed Markdown into formatting").click();
+        h.run_steps(3);
+        assert!(!h.state().settings.autoformat);
+        assert!(!lock(&h.state().session).editor.autoformat);
+        h.get_by_label("Restore defaults").click();
+        h.run_steps(3);
+        assert_eq!(h.state().settings.theme, ThemeMode::System);
+        assert!(h.state().settings.autoformat);
+        h.get_by_label("Done").click();
+        h.run_steps(3);
+        assert!(h.state().dialog.is_none());
+    }
+
+    #[test]
+    fn the_about_window_shows_the_logo_and_version() {
+        let mut h = window("", Settings::default());
+        h.state_mut().dialog = Some(Dialog::About);
+        h.run_steps(4);
+        assert!(h.state().about_mark.is_some());
+        h.get_by_label_contains(env!("CARGO_PKG_VERSION"));
+        h.get_by_label("Project page");
+    }
+
+    #[test]
     fn every_view_draws() {
         let sample = "# A\n\n- x\n  1. y\n- [ ] z\n\n> q **b** [l](u)\n\n| a | b |\n|:-:|--:|\n| 1 | |\n\n```rs\nx\n```\n\n---\n\n![i](none.png)\n\n<div>r</div>\n";
         for dark in [false, true] {
-            let s = Settings { dark, hover_reveal: true, ..Settings::default() };
+            let theme = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+            let s = Settings { theme, hover_reveal: true, ..Settings::default() };
             let mut h = window(sample, s);
             for y in (120..780).step_by(30) {
                 h.hover_at(egui::pos2(700.0, y as f32));

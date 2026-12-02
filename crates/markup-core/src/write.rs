@@ -112,13 +112,32 @@ fn blocks(list: &[&Block], bullet: char) -> String {
     // Width of the marker at each list depth, used to indent nested content.
     let mut widths: Vec<usize> = Vec::new();
     let mut counters: Vec<Option<u64>> = Vec::new();
+    // Neighbours on the same side share one wrapper.
+    let mut open: Option<&'static str> = None;
     for (i, b) in list.iter().enumerate() {
+        let side = side(b);
         if i > 0 {
+            if open.is_some() && open != side {
+                out.push_str(
+                    "
+
+</div>",
+                );
+                open = None;
+            }
             out.push_str(&separator(list[i - 1], b));
             if list[i - 1].quote != b.quote {
                 widths.clear();
                 counters.clear();
             }
+        }
+        if let (Some(name), true) = (side, open.is_none()) {
+            out.push_str(&format!(
+                "<div align=\"{name}\">
+
+"
+            ));
+            open = side;
         }
         let mut first = String::new();
         let mut rest = String::new();
@@ -164,7 +183,24 @@ fn blocks(list: &[&Block], bullet: char) -> String {
             out.push_str(if keep { &full } else { full.trim_end() });
         }
     }
+    if open.is_some() {
+        out.push_str(
+            "
+
+</div>",
+        );
+    }
     out
+}
+
+/// The name of the side a block is moved to, if it is moved at all.
+fn side(b: &Block) -> Option<&'static str> {
+    match b.aligned() {
+        Align::None => None,
+        Align::Left => Some("left"),
+        Align::Center => Some("center"),
+        Align::Right => Some("right"),
+    }
 }
 
 fn body(b: &Block) -> String {

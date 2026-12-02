@@ -21,6 +21,11 @@ fn stamp(path: &Path) -> Stamp {
 }
 
 impl Session {
+    /// The page shown on first launch, and again from the Help menu. It has no file.
+    pub fn welcome() -> Self {
+        Self { editor: Editor::from_markdown(include_str!("../../../assets/welcome.md")), ..Self::default() }
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
         let text = String::from_utf8(bytes).map_err(|_| "This file is not UTF-8 text.".to_owned())?;

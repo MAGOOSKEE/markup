@@ -38,7 +38,8 @@ Get the latest version from the [releases page](https://github.com/MAGOOSKEE/mar
 | Platform | File | To install |
 | :-- | :-- | :-- |
 | **macOS** 11 or later, Intel and Apple silicon | `macos-universal.dmg` | Open it and drag Markup to Applications |
-| **Windows** 10 or later, 64-bit | `windows-x86_64.zip` | Unzip it anywhere and open `markup.exe` |
+| **Windows** 10 or later, 64-bit | `windows-x86_64-setup.exe` | Run it and follow the steps. No administrator rights needed |
+| | `windows-x86_64.zip` | Or unzip it anywhere and open `markup.exe` |
 | **Linux**, 64-bit | `linux-x86_64.tar.gz` | Unpack it and run `./install.sh` |
 
 > [!NOTE]
@@ -54,13 +55,15 @@ Get the latest version from the [releases page](https://github.com/MAGOOSKEE/mar
 * Bulleted, numbered and task lists, with nesting
 * Tables with row, column and alignment controls
 * Quotes, code blocks, pictures and horizontal lines
+* Paragraphs, headings and pictures can sit on the left, in the middle or on the right. The side is saved as a `<div align="center">` wrapper, so other Markdown viewers such as GitHub show it too
 * Markdown typed by hand turns into formatting, so `## ` makes a heading and `**bold**` makes **bold**
 
 ### Working
 
 * Outline, find and replace, undo and redo, zoom and word count
 * A Markdown source view, and an option to reveal markers on hover
-* Light and dark themes
+* Light and dark themes, or follow your system and change with it
+* A settings window for the theme, font, size, zoom and how Markup behaves while you type
 * Lexend by default, or any font on your computer
 * HTML export
 
@@ -79,9 +82,11 @@ Use <kbd>⌘</kbd> on macOS and <kbd>Ctrl</kbd> on Windows and Linux.
 | Paragraph, headings 1 to 6 | <kbd>0</kbd>, <kbd>1</kbd> to <kbd>6</kbd> |
 | Numbered, bulleted, task list | <kbd>Shift</kbd> <kbd>7</kbd> <kbd>8</kbd> <kbd>9</kbd> |
 | Quote, code block | <kbd>Shift</kbd> <kbd>Q</kbd>, <kbd>Shift</kbd> <kbd>K</kbd> |
+| Align left, center, right | <kbd>Shift</kbd> <kbd>L</kbd>, <kbd>Shift</kbd> <kbd>E</kbd>, <kbd>Shift</kbd> <kbd>R</kbd> |
 | Find and replace | <kbd>F</kbd> |
 | Markdown source | <kbd>/</kbd> |
 | Outline | <kbd>Shift</kbd> <kbd>O</kbd> |
+| Settings | <kbd>,</kbd> |
 
 </details>
 
