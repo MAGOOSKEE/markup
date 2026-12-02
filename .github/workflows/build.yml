@@ -1,9 +1,8 @@
 name: Build
 
+# Builds are made on local computers with scripts/release.sh, so nothing here starts by itself.
+# Run it by hand from the Actions tab when a build on GitHub's machines is wanted.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:

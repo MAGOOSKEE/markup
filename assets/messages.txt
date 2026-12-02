@@ -1,0 +1,164 @@
+# The lines shown at the top of the home page, and the tips under them.
+#
+# Edit freely. A line that starts with # is a note and is ignored. A line in [square brackets]
+# starts a group. Every other line is one message. Blank lines are ignored.
+#
+# A greeting is chosen when the home page opens, from the groups that fit the moment:
+#   time of day   morning (5 to 11), afternoon (12 to 16), evening (17 to 21),
+#                 night (22 and 23), smallhours (0 to 4)
+#   day           monday to sunday, and weekend for Saturday and Sunday
+#   month         january to december
+#   special days  newyear, valentine, piday, aprilfools, maythefourth, halloween,
+#                 xmas (24 to 26 December), newyearseve
+#   always        any
+#   rare          silly (about one greeting in eight)
+# On a special day, most greetings come from that day's group. Time of day counts double.
+# The same greeting is never shown twice in a row. The [tips] group is shown in the tip card.
+
+[morning]
+Good morning. The page is blank, which means it is full of potential.
+Morning. Coffee first, then Markdown. Or both at once, nobody is judging.
+Rise and write. The words are still in bed, but they can be persuaded.
+A fresh morning and a fresh document. What could possibly go wrong?
+Good morning. Today's forecast: scattered headings with a chance of bullet points.
+Early start. Future you sends thanks, and possibly a snack.
+
+[afternoon]
+Good afternoon. Lunch was a draft too, wasn't it?
+Afternoon already. A fine time to write the thing you meant to write this morning.
+The afternoon slump is real. Bold text helps, somehow.
+Good afternoon. Your documents missed you, especially the unfinished ones.
+Halfway through the day and halfway through a paragraph. Right on schedule.
+Good afternoon. Time for one more heading before the meeting that could have been a note.
+
+[evening]
+Good evening. The day is done, the document is not.
+Evening. A fine time to tidy your notes and pretend that was the plan all along.
+Good evening. Settle in. The cursor is patient and has nowhere to be.
+Winding down? Wind down with a bulleted list.
+Evening writing is just morning writing with better lighting.
+Good evening. The dark theme suits this hour, and a bit of drama.
+
+[night]
+Still up? So are we. Let's write something small and honest.
+Good night, or good writing, whichever comes first.
+Night mode engaged. Productivity: debatable. Vibes: excellent.
+One more paragraph, then bed. We both know how that goes.
+The quiet hours are good for ideas and bad for deadlines. Choose wisely.
+
+[smallhours]
+It is very late. Or very early. Either way, drink some water.
+Writing at this hour counts as dedication. Or a cry for help. Mostly dedication.
+The best ideas arrive at 3 AM and look strange at breakfast. Save a copy anyway.
+Everyone else is asleep. Your Markdown is awake.
+Midnight oil, now with headings.
+
+[monday]
+Happy Monday. We will start gently, with one heading.
+Monday: the day to-do lists are born.
+New week, new document. The old ones are fine, they are just resting.
+Monday has arrived. Please format it responsibly.
+
+[tuesday]
+Tuesday. The most underrated day to finish something.
+It is Tuesday, so the week has stopped pretending to be new.
+
+[wednesday]
+Midweek. You can see both ends of the week from here.
+Wednesday: a hump day, or just a day with a very long heading.
+
+[thursday]
+Thursday, the Friday that has not quite shown up yet.
+Almost Friday. Keep your drafts close and your deadlines closer.
+
+[friday]
+Friday. Ship the document, then close the laptop with a flourish.
+It is Friday, which makes every heading a little lighter.
+Friday afternoon is for finishing things, or for looking like you did.
+
+[saturday]
+Saturday. Write whatever you like, nobody is grading.
+Weekend writing is the purest kind, with no meetings.
+
+[sunday]
+Sunday. A good day for notes, plans and one more cup of tea.
+Sunday scaries? Write them down. They shrink in Markdown.
+
+[weekend]
+Weekend mode. Pajamas are an acceptable dress code for documents.
+Writing on the weekend? We will keep the page nice and quiet.
+
+[january]
+January: the month of fresh notebooks and optimistic task lists.
+
+[april]
+April showers bring May documents.
+
+[october]
+October. The leaves are changing and so is your word count.
+
+[december]
+December. A small heading for everything you finished this year.
+
+[newyear]
+Happy New Year. The first document of the year is a collector's item.
+New year, same Markdown. Your resolutions fit nicely in a task list.
+
+[valentine]
+Happy Valentine's Day. Roses are red, headings are bold, your notes are neat and the page is not cold.
+A love letter is just a document with feelings. Go on.
+
+[piday]
+Happy Pi Day. 3.14159, and rounding up is perfectly fine in prose.
+
+[aprilfools]
+Happy April Fools. This message is serious. The next one might not be.
+Nothing on this page is a prank, except the idea that you will only write one paragraph.
+
+[maythefourth]
+May the Fourth be with you, and may your headings always be level.
+
+[halloween]
+Happy Halloween. The scariest thing here is a blank page, and even that is friendly.
+Spooky season. Your unfinished drafts are not ghosts, they are just waiting.
+
+[xmas]
+Happy holidays. Write the gift list, then hide it from the people on it.
+Merry everything. The document will keep until you are back from the feast.
+
+[newyearseve]
+Last day of the year. Archive the old drafts, or at least promise to.
+
+[any]
+Welcome back. Your documents are exactly where you left them.
+Ready when you are. No rush, the cursor blinks on its own time.
+Everything here is plain Markdown, so nothing is ever held hostage.
+Write first, format later. Or the other way round. We do not mind.
+Blank page energy: stay curious.
+Your words are safe here, and so are the bytes you did not touch.
+Hello again. Shall we make something tidy?
+Type, save, repeat. It is a classic for a reason.
+
+[silly]
+This greeting was chosen at random. The universe has no further comments.
+Fun fact: a Markdown file never complains about your spelling. We stay out of it too.
+Behold the home page, where every great document pretends it started.
+No documents were harmed in the making of this greeting.
+Somewhere a heading level 1 is feeling very important. Let it have this.
+If this page had a mood, it would be ready, with a small pun.
+The cursor is not blinking at you. It is just very enthusiastic.
+Please remember to save. Your hard work deserves better than a power cut.
+
+[tips]
+Press Ctrl+Shift+E to center a paragraph, a heading or a picture.
+Drop a picture onto the window to add it to your document.
+Press Ctrl+/ to see the Markdown behind the page.
+Type ## and a space at the start of a line to make a heading.
+Press Ctrl+K to turn the selected words into a link.
+Press Ctrl+Shift+V to paste text without its formatting.
+Turn on Reveal Markdown on hover in Settings to see the marks under your pointer.
+Anything you do not change is saved byte for byte, so your diffs stay small.
+Press Ctrl+F to find text. Replace works across the whole document.
+Press Ctrl+Shift+O to show or hide the outline of your headings.
+AI access is off until you turn it on in the AI menu.
+Markup follows your system theme by default. You can change that in Settings.

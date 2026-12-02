@@ -59,6 +59,11 @@ pub struct Settings {
     pub ai_access: bool,
     /// Set once the welcome page has been shown on its own.
     pub welcomed: bool,
+    /// Whether Markup opens on the home page. Off opens a blank document.
+    pub start_home: bool,
+    /// The last greeting and tip shown, so that they are not repeated at once.
+    pub last_greeting: String,
+    pub last_tip: String,
     /// Whether to look for new versions without being asked.
     pub check_updates: bool,
     /// Whether a new version is downloaded when found and installed when Markup closes.
@@ -82,6 +87,9 @@ impl Default for Settings {
             outline: true,
             ai_access: false,
             welcomed: false,
+            start_home: true,
+            last_greeting: String::new(),
+            last_tip: String::new(),
             check_updates: true,
             install_updates: true,
             last_check: 0,

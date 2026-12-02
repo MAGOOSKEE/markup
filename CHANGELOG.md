@@ -7,7 +7,8 @@ The first release of Markup, a graphical Markdown editor. Downloads are named wi
 * Edit a formatted page while the file stays plain Markdown
 * Headings, inline styles, links, lists, tasks, quotes, tables, code blocks and pictures
 * Align paragraphs, headings and pictures left, center or right
-* A welcome page on first launch, which you can open again from Help
+* A home page with recent documents, a greeting that suits the time of day, and tips
+* A welcome tour, which you can open from the home page or the Help menu
 * Light, dark or follow the system theme, which changes while Markup is open
 * A settings window with the theme, font, size, zoom, typing behavior, outline and startup choices
 * A redesigned About window with the logo

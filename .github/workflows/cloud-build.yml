@@ -1,0 +1,97 @@
+name: Cloud build
+
+# Builds the packages that cannot be made on a Windows computer, so that scripts/release.sh can
+# collect them. Start it with: sh scripts/release.sh cloud v0.1.0a
+# Tests, lints and the Windows packages are done on the local computer, which keeps this short.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release tag, such as v0.1.0a
+        required: true
+        type: string
+      linux:
+        description: Build the AppImage
+        type: boolean
+        default: true
+      macos:
+        description: Build the disk image
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux
+    if: inputs.linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Install Linux libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libgl1-mesa-dev desktop-file-utils
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cloud-linux-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cloud-linux-cargo-
+      - name: Build and pack
+        env:
+          TAG: ${{ inputs.tag }}
+        run: sh scripts/release.sh build "$TAG" --skip-tests
+      - name: Check the AppImage
+        run: |
+          desktop-file-validate packaging/linux/markup.desktop
+          image=$(ls "$PWD"/dist/Markup-*-linux-x86_64.AppImage)
+          cd "$RUNNER_TEMP"
+          "$image" --appimage-extract > /dev/null
+          test -x squashfs-root/AppRun
+          test -x squashfs-root/usr/bin/markup
+          test -x squashfs-root/usr/bin/markup-mcp
+          test -f squashfs-root/markup.desktop
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Markup-linux
+          path: dist
+          if-no-files-found: error
+          retention-days: 3
+
+  macos:
+    name: macOS
+    if: inputs.macos
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+      - name: Build and pack
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          sh scripts/release.sh build "$TAG" --skip-tests
+          lipo -archs target/Markup.app/Contents/MacOS/markup
+          codesign --verify --strict target/Markup.app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Markup-macos
+          path: dist
+          if-no-files-found: error
+          retention-days: 3

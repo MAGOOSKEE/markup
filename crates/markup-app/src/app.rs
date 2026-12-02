@@ -14,6 +14,9 @@ use markup_core::{self as core, Command, Kind, Mark, Pos};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod home;
+mod settings_view;
+
 #[derive(Clone, PartialEq)]
 enum Next {
     New,
@@ -65,6 +68,12 @@ pub struct App {
     dark: bool,
     about_mark: Option<egui::TextureHandle>,
     updater: Updater,
+    /// Whether the home page is showing instead of the document.
+    home: bool,
+    greeting: String,
+    tip: String,
+    recent: Vec<home::Recent>,
+    settings_page: settings_view::Page,
     surface: Surface,
     find: Find,
     source: Source,
@@ -85,6 +94,7 @@ const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O)
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 const SAVE_AS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
 const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+const HOME: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::H);
 const SETTINGS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 const SOURCE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Slash);
 const OUTLINE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::O);
@@ -96,12 +106,11 @@ fn lock(session: &Arc<Mutex<Session>>) -> MutexGuard<'_, Session> {
 impl App {
     pub fn new(ctx: &egui::Context, file: Option<PathBuf>) -> Self {
         let settings = Settings::load();
-        // New users see the welcome page once, unless they started by opening a file.
-        let first_run = file.is_none() && !settings.welcomed;
+        // Without a file to open, Markup starts on the home page unless that was turned off.
+        let to_home = file.is_none() && settings.start_home;
         let mut app = Self::with_settings(ctx, file, settings);
-        if first_run {
-            app.replace(Session::welcome());
-            app.settings.welcomed = true;
+        if to_home {
+            app.go_home();
         }
         app
     }
@@ -117,6 +126,11 @@ impl App {
             dark,
             about_mark: None,
             updater: Updater::new(),
+            home: false,
+            greeting: String::new(),
+            tip: String::new(),
+            recent: Vec::new(),
+            settings_page: settings_view::Page::default(),
             surface: Surface::default(),
             find: Find::default(),
             source: Source::default(),
@@ -157,6 +171,8 @@ impl App {
     }
 
     fn replace(&mut self, mut s: Session) {
+        // Whatever the document is, it is what the window shows from now on.
+        self.home = false;
         let mut current = lock(&self.session);
         // Keeps revisions distinct, so an AI client cannot edit a file it never read.
         s.editor.revision = current.editor.revision + 1;
@@ -324,19 +340,22 @@ impl App {
         }
         let hit = |k: &KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(k));
         // Longer combinations first, since they contain the shorter ones.
-        if hit(&SAVE_AS) {
+        let page = !self.home;
+        if hit(&HOME) {
+            self.go_home();
+        } else if hit(&SAVE_AS) && page {
             self.save_as();
-        } else if hit(&OUTLINE) {
+        } else if hit(&OUTLINE) && page {
             self.settings.outline = !self.settings.outline;
         } else if hit(&NEW) {
             self.guard(Next::New, ctx);
         } else if hit(&OPEN) {
             self.guard(Next::Open(None), ctx);
-        } else if hit(&SAVE) {
+        } else if hit(&SAVE) && page {
             self.save(false);
-        } else if hit(&FIND) {
+        } else if hit(&FIND) && page {
             self.open_find();
-        } else if hit(&SOURCE) {
+        } else if hit(&SOURCE) && page {
             self.toggle_source();
         } else if hit(&SETTINGS) {
             self.dialog = Some(Dialog::Settings);
@@ -377,6 +396,10 @@ impl App {
             };
             ui.menu_button("File", |ui| {
                 ui.set_min_width(210.0);
+                if item(ui, "Home", Some(&HOME)) {
+                    self.go_home();
+                }
+                ui.separator();
                 if item(ui, "New", Some(&NEW)) {
                     self.guard(Next::New, &ctx);
                 }
@@ -1170,339 +1193,224 @@ impl App {
         }
         let mut keep = true;
         let mut after: Option<After> = None;
-        let response =
-            egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
-                ui.set_width(match dialog {
-                    Dialog::Ai | Dialog::Shortcuts => 520.0,
-                    Dialog::Settings => 540.0,
-                    Dialog::About => 420.0,
-                    _ => 380.0,
-                });
-                match &mut dialog {
-                    Dialog::Unsaved(next) => {
-                        ui.heading("Save your changes?");
-                        ui.label("This document has changes that are not saved.");
-                        buttons(ui, |ui| {
-                            let next = next.clone();
-                            if primary(ui, "Save").clicked() {
-                                keep = false;
-                                let (next, ctx) = (next.clone(), ctx.clone());
-                                after = Some(Box::new(move |app| {
-                                    if app.save(false) {
-                                        app.proceed(next, &ctx);
-                                    }
-                                }));
-                            }
-                            if ui.button("Cancel").clicked() {
-                                keep = false;
-                            }
-                            if ui.button("Discard").clicked() {
-                                keep = false;
-                                let ctx = ctx.clone();
-                                after = Some(Box::new(move |app| app.proceed(next, &ctx)));
-                            }
-                        });
+        let response = egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
+            ui.set_width(match dialog {
+                Dialog::Ai | Dialog::Shortcuts => 520.0,
+                Dialog::Settings => 780.0,
+                Dialog::About => 420.0,
+                _ => 380.0,
+            });
+            match &mut dialog {
+                Dialog::Unsaved(next) => {
+                    ui.heading("Save your changes?");
+                    ui.label("This document has changes that are not saved.");
+                    buttons(ui, |ui| {
+                        let next = next.clone();
+                        if primary(ui, "Save").clicked() {
+                            keep = false;
+                            let (next, ctx) = (next.clone(), ctx.clone());
+                            after = Some(Box::new(move |app| {
+                                if app.save(false) {
+                                    app.proceed(next, &ctx);
+                                }
+                            }));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                        if ui.button("Discard").clicked() {
+                            keep = false;
+                            let ctx = ctx.clone();
+                            after = Some(Box::new(move |app| app.proceed(next, &ctx)));
+                        }
+                    });
+                }
+                Dialog::Overwrite => {
+                    ui.heading("The file changed on disk");
+                    ui.label("Another program changed this file after it was opened. Saving replaces that version.");
+                    buttons(ui, |ui| {
+                        if ui.button("Save as…").clicked() {
+                            keep = false;
+                            after = Some(Box::new(|app| {
+                                app.save_as();
+                            }));
+                        }
+                        if ui.button("Replace").clicked() {
+                            keep = false;
+                            after = Some(Box::new(|app| {
+                                app.save(true);
+                            }));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+                Dialog::Link { url, existing } => {
+                    ui.heading("Link");
+                    let edit =
+                        ui.add(egui::TextEdit::singleline(url).desired_width(f32::INFINITY).hint_text("Address"));
+                    if !edit.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        keep = false;
+                        let url = url.clone();
+                        after = Some(Box::new(move |app| app.run(Command::Link(Some(url)))));
+                    } else {
+                        edit.request_focus();
                     }
-                    Dialog::Overwrite => {
-                        ui.heading("The file changed on disk");
-                        ui.label(
-                            "Another program changed this file after it was opened. Saving replaces that version.",
-                        );
-                        buttons(ui, |ui| {
-                            if ui.button("Save as…").clicked() {
-                                keep = false;
-                                after = Some(Box::new(|app| {
-                                    app.save_as();
-                                }));
-                            }
-                            if ui.button("Replace").clicked() {
-                                keep = false;
-                                after = Some(Box::new(|app| {
-                                    app.save(true);
-                                }));
-                            }
-                            if ui.button("Cancel").clicked() {
-                                keep = false;
-                            }
-                        });
-                    }
-                    Dialog::Link { url, existing } => {
-                        ui.heading("Link");
-                        let edit =
-                            ui.add(egui::TextEdit::singleline(url).desired_width(f32::INFINITY).hint_text("Address"));
-                        if !edit.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    buttons(ui, |ui| {
+                        if primary(ui, "Apply").clicked() {
                             keep = false;
                             let url = url.clone();
                             after = Some(Box::new(move |app| app.run(Command::Link(Some(url)))));
-                        } else {
-                            edit.request_focus();
                         }
-                        buttons(ui, |ui| {
-                            if primary(ui, "Apply").clicked() {
-                                keep = false;
-                                let url = url.clone();
-                                after = Some(Box::new(move |app| app.run(Command::Link(Some(url)))));
-                            }
-                            if ui.button("Cancel").clicked() {
-                                keep = false;
-                            }
-                            if *existing && ui.button("Remove link").clicked() {
-                                keep = false;
-                                after = Some(Box::new(|app| app.run(Command::Link(None))));
-                            }
-                        });
-                    }
-                    Dialog::Ai => {
-                        ui.heading("AI access");
-                        ui.label(
-                            "Lets an AI assistant on this computer read and edit the open document through the Model \
-                         Context Protocol. Every AI edit is one undo step.",
-                        );
-                        let mut on = self.control.is_some();
-                        if ui.checkbox(&mut on, "Allow AI access").changed() {
-                            self.settings.ai_access = on;
-                            self.control = None;
-                            if on {
-                                after = Some(Box::new({
-                                    let ctx = ctx.clone();
-                                    move |app| app.start_ai(&ctx)
-                                }));
-                            }
-                        }
-                        ui.separator();
-                        ui.label("Add Markup to your assistant with this configuration:");
-                        let server = std::env::current_exe()
-                            .ok()
-                            .and_then(|p| {
-                                p.parent().map(|d| d.join(format!("markup-mcp{}", std::env::consts::EXE_SUFFIX)))
-                            })
-                            .unwrap_or_else(|| "markup-mcp".into());
-                        let config = match std::env::var_os("APPIMAGE") {
-                            // Inside an AppImage the server is reached through the same file.
-                            Some(image) => serde_json::json!({
-                                "mcpServers": { "markup": { "command": PathBuf::from(image), "args": ["--mcp"] } }
-                            }),
-                            None => serde_json::json!({ "mcpServers": { "markup": { "command": server } } }),
-                        };
-                        let mut text = serde_json::to_string_pretty(&config).unwrap_or_default();
-                        ui.add(
-                            egui::TextEdit::multiline(&mut text.as_str())
-                                .code_editor()
-                                .desired_rows(7)
-                                .desired_width(f32::INFINITY),
-                        );
-                        buttons(ui, |ui| {
-                            if primary(ui, "Done").clicked() {
-                                keep = false;
-                            }
-                            if ui.button("Copy configuration").clicked() {
-                                ctx.copy_text(std::mem::take(&mut text));
-                            }
-                        });
-                    }
-                    Dialog::About => {
-                        let accent = theme::palette(self.dark).accent;
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(10.0);
-                            if let Some(mark) = &self.about_mark {
-                                // The picture is drawn at twice its size on screen, so it stays sharp.
-                                ui.add(egui::Image::new(mark).fit_to_exact_size(mark.size_vec2() / 2.0).tint(accent));
-                            }
-                            ui.add_space(14.0);
-                            ui.label(RichText::new("Markup").font(FontId::new(32.0, theme::family("semibold"))));
-                            ui.label(RichText::new(format!("Version {}", update::RELEASE)).weak());
-                            ui.add_space(8.0);
-                            ui.label("Write Markdown the way you write a document.");
-                        });
-                        ui.add_space(14.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                        let system = match std::env::consts::OS {
-                            "windows" => "Windows",
-                            "macos" => "macOS",
-                            "linux" => "Linux",
-                            other => other,
-                        };
-                        let rows = [
-                            ("License", "PolyForm Noncommercial 1.0.0".to_owned()),
-                            ("Built with", "Rust and egui".to_owned()),
-                            ("Page font", "Lexend, SIL Open Font License".to_owned()),
-                            ("Icons", "Material Icons, Apache License 2.0".to_owned()),
-                            ("System", format!("{system}, {}", std::env::consts::ARCH)),
-                        ];
-                        egui::Grid::new("about").num_columns(2).spacing([22.0, 6.0]).show(ui, |ui| {
-                            for (what, value) in rows {
-                                ui.label(RichText::new(what).weak());
-                                ui.label(value);
-                                ui.end_row();
-                            }
-                        });
-                        buttons(ui, |ui| {
-                            if primary(ui, "Close").clicked() {
-                                keep = false;
-                            }
-                            if ui.button("Project page").clicked() {
-                                let _ = open::that_detached("https://github.com/MAGOOSKEE/markup");
-                            }
-                        });
-                    }
-                    Dialog::Settings => {
-                        ui.heading("Settings");
-                        let room = (ctx.content_rect().height() - 190.0).max(240.0);
-                        egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
-                    section(ui, "Appearance");
-                    egui::Grid::new("settings-appearance").num_columns(2).spacing([24.0, 8.0]).show(ui, |ui| {
-                        ui.label("Theme");
-                        ui.horizontal(|ui| {
-                            for mode in ThemeMode::ALL {
-                                ui.selectable_value(&mut self.settings.theme, mode, mode.label());
-                            }
-                        });
-                        ui.end_row();
-                        ui.label("Page font");
-                        self.font_picker(ui);
-                        ui.end_row();
-                        ui.label("Text size");
-                        ui.add(
-                            egui::DragValue::new(&mut self.settings.size)
-                                .range(10.0..=32.0)
-                                .speed(0.1)
-                                .fixed_decimals(0),
-                        );
-                        ui.end_row();
-                        ui.label("Page zoom");
-                        let mut percent = (self.settings.zoom * 100.0).round();
-                        if ui.add(egui::Slider::new(&mut percent, 50.0..=250.0).suffix("%").step_by(5.0)).changed() {
-                            self.settings.zoom = percent / 100.0;
-                        }
-                        ui.end_row();
-                    });
-                    ui.label(RichText::new("System follows the light or dark choice of your computer.").small().weak());
-
-                    section(ui, "Editing");
-                    ui.checkbox(&mut self.settings.autoformat, "Turn typed Markdown into formatting");
-                    ui.label(
-                        RichText::new(
-                            "For example, ## at the start of a line makes a heading and **bold** makes bold text.",
-                        )
-                        .small()
-                        .weak(),
-                    );
-                    ui.checkbox(&mut self.settings.hover_reveal, "Show Markdown marks when the pointer is over a line");
-
-                    section(ui, "Window");
-                    ui.checkbox(&mut self.settings.outline, "Show the outline");
-
-                    section(ui, "Files and startup");
-                    let mut again = !self.settings.welcomed;
-                    if ui.checkbox(&mut again, "Show the welcome page the next time Markup starts").changed() {
-                        self.settings.welcomed = !again;
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let any = !self.settings.recent.is_empty();
-                        if ui.add_enabled(any, Button::new("Clear recent files")).clicked() {
-                            self.settings.recent.clear();
-                        }
-                        if ui.button("AI access…").clicked() {
+                        if ui.button("Cancel").clicked() {
                             keep = false;
-                            after = Some(Box::new(|app| app.dialog = Some(Dialog::Ai)));
+                        }
+                        if *existing && ui.button("Remove link").clicked() {
+                            keep = false;
+                            after = Some(Box::new(|app| app.run(Command::Link(None))));
                         }
                     });
-
-                    section(ui, "Updates");
-                    ui.checkbox(&mut self.settings.check_updates, "Check for updates automatically");
-                    let can_install = self.updater.can_install();
-                    ui.add_enabled_ui(self.settings.check_updates && can_install, |ui| {
-                        ui.checkbox(&mut self.settings.install_updates, "Install updates automatically");
-                    });
-                    let how = if can_install {
-                        "A new version is downloaded in the background and installed when you close Markup."
-                    } else {
-                        "This copy cannot replace itself, so Markup shows what is new and opens the download page."
-                    };
-                    ui.label(RichText::new(how).small().weak());
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Check now").clicked() {
-                            self.updater.check(ctx, true);
-                        }
-                        let status = match &self.updater.state {
-                            State::Checking => "Checking...".to_owned(),
-                            State::Available(r) => format!("Version {} is available.", r.version),
-                            State::Downloading { .. } => "Downloading the update...".to_owned(),
-                            State::Ready { .. } => "An update is ready to install.".to_owned(),
-                            State::Failed(_) => "The check did not work. Try again later.".to_owned(),
-                            _ => format!(
-                                "Version {}. Last checked {}.",
-                                update::RELEASE,
-                                update::ago(self.settings.last_check, update::unix_now())
-                            ),
-                        };
-                        ui.label(RichText::new(status).small().weak());
-                    });
-                    });
-                        buttons(ui, |ui| {
-                            if primary(ui, "Done").clicked() {
-                                keep = false;
-                            }
-                            if ui.button("Restore defaults").clicked() {
-                                let kept = self.settings.clone();
-                                self.settings = Settings {
-                                    recent: kept.recent,
-                                    ai_access: kept.ai_access,
-                                    welcomed: kept.welcomed,
-                                    ..Settings::default()
-                                };
-                                self.set_font(ctx, theme::DEFAULT_FONT);
-                            }
-                        });
-                    }
-                    Dialog::Shortcuts => {
-                        ui.heading("Keyboard shortcuts");
-                        let cmd = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl " };
-                        let rows = [
-                            ("Bold, italic, inline code", "B, I, E"),
-                            ("Strikethrough", "Shift X"),
-                            ("Link", "K"),
-                            ("Clear formatting", "\\"),
-                            ("Paragraph, headings 1 to 6", "0, 1 to 6"),
-                            ("Numbered, bulleted, task list", "Shift 7, 8, 9"),
-                            ("Quote, code block", "Shift Q, Shift K"),
-                            ("Settings", ","),
-                            ("Align left, center, right", "Shift L, E, R"),
-                            ("Indent, outdent", "], ["),
-                            ("Leave a code block or table", "Enter"),
-                            ("Find and replace", "F"),
-                            ("Markdown source", "/"),
-                            ("Outline", "Shift O"),
-                            ("Open a link", "Click"),
-                            ("Paste as plain text", "Shift V"),
-                        ];
-                        egui::Grid::new("keys").num_columns(2).spacing([40.0, 6.0]).show(ui, |ui| {
-                            for (what, keys) in rows {
-                                ui.label(what);
-                                ui.label(RichText::new(format!("{cmd} {keys}")).weak());
-                                ui.end_row();
-                            }
-                        });
-                        buttons(ui, |ui| {
-                            if primary(ui, "Close").clicked() {
-                                keep = false;
-                            }
-                        });
-                    }
-                    Dialog::Message(text) => {
-                        ui.heading("Markup");
-                        ui.label(text.as_str());
-                        buttons(ui, |ui| {
-                            if primary(ui, "Close").clicked() {
-                                keep = false;
-                            }
-                        });
-                    }
                 }
-            });
+                Dialog::Ai => {
+                    ui.heading("AI access");
+                    ui.label(
+                        "Lets an AI assistant on this computer read and edit the open document through the Model \
+                         Context Protocol. Every AI edit is one undo step.",
+                    );
+                    let mut on = self.control.is_some();
+                    if ui.checkbox(&mut on, "Allow AI access").changed() {
+                        self.settings.ai_access = on;
+                        self.control = None;
+                        if on {
+                            after = Some(Box::new({
+                                let ctx = ctx.clone();
+                                move |app| app.start_ai(&ctx)
+                            }));
+                        }
+                    }
+                    ui.separator();
+                    ui.label("Add Markup to your assistant with this configuration:");
+                    let server = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.join(format!("markup-mcp{}", std::env::consts::EXE_SUFFIX))))
+                        .unwrap_or_else(|| "markup-mcp".into());
+                    let config = match std::env::var_os("APPIMAGE") {
+                        // Inside an AppImage the server is reached through the same file.
+                        Some(image) => serde_json::json!({
+                            "mcpServers": { "markup": { "command": PathBuf::from(image), "args": ["--mcp"] } }
+                        }),
+                        None => serde_json::json!({ "mcpServers": { "markup": { "command": server } } }),
+                    };
+                    let mut text = serde_json::to_string_pretty(&config).unwrap_or_default();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text.as_str())
+                            .code_editor()
+                            .desired_rows(7)
+                            .desired_width(f32::INFINITY),
+                    );
+                    buttons(ui, |ui| {
+                        if primary(ui, "Done").clicked() {
+                            keep = false;
+                        }
+                        if ui.button("Copy configuration").clicked() {
+                            ctx.copy_text(std::mem::take(&mut text));
+                        }
+                    });
+                }
+                Dialog::About => {
+                    let accent = theme::palette(self.dark).accent;
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(10.0);
+                        if let Some(mark) = &self.about_mark {
+                            // The picture is drawn at twice its size on screen, so it stays sharp.
+                            ui.add(egui::Image::new(mark).fit_to_exact_size(mark.size_vec2() / 2.0).tint(accent));
+                        }
+                        ui.add_space(14.0);
+                        ui.label(RichText::new("Markup").font(FontId::new(32.0, theme::family("semibold"))));
+                        ui.label(RichText::new(format!("Version {}", update::RELEASE)).weak());
+                        ui.add_space(8.0);
+                        ui.label("Write Markdown the way you write a document.");
+                    });
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let system = match std::env::consts::OS {
+                        "windows" => "Windows",
+                        "macos" => "macOS",
+                        "linux" => "Linux",
+                        other => other,
+                    };
+                    let rows = [
+                        ("License", "PolyForm Noncommercial 1.0.0".to_owned()),
+                        ("Built with", "Rust and egui".to_owned()),
+                        ("Page font", "Lexend, SIL Open Font License".to_owned()),
+                        ("Icons", "Material Icons, Apache License 2.0".to_owned()),
+                        ("System", format!("{system}, {}", std::env::consts::ARCH)),
+                    ];
+                    egui::Grid::new("about").num_columns(2).spacing([22.0, 6.0]).show(ui, |ui| {
+                        for (what, value) in rows {
+                            ui.label(RichText::new(what).weak());
+                            ui.label(value);
+                            ui.end_row();
+                        }
+                    });
+                    buttons(ui, |ui| {
+                        if primary(ui, "Close").clicked() {
+                            keep = false;
+                        }
+                        if ui.button("Project page").clicked() {
+                            let _ = open::that_detached("https://github.com/MAGOOSKEE/markup");
+                        }
+                    });
+                }
+                Dialog::Settings => self.settings_ui(ui, ctx, &mut keep, &mut after),
+                Dialog::Shortcuts => {
+                    ui.heading("Keyboard shortcuts");
+                    let cmd = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl " };
+                    let rows = [
+                        ("Bold, italic, inline code", "B, I, E"),
+                        ("Strikethrough", "Shift X"),
+                        ("Link", "K"),
+                        ("Clear formatting", "\\"),
+                        ("Paragraph, headings 1 to 6", "0, 1 to 6"),
+                        ("Numbered, bulleted, task list", "Shift 7, 8, 9"),
+                        ("Quote, code block", "Shift Q, Shift K"),
+                        ("Settings", ","),
+                        ("Home page", "Shift H"),
+                        ("Align left, center, right", "Shift L, E, R"),
+                        ("Indent, outdent", "], ["),
+                        ("Leave a code block or table", "Enter"),
+                        ("Find and replace", "F"),
+                        ("Markdown source", "/"),
+                        ("Outline", "Shift O"),
+                        ("Open a link", "Click"),
+                        ("Paste as plain text", "Shift V"),
+                    ];
+                    egui::Grid::new("keys").num_columns(2).spacing([40.0, 6.0]).show(ui, |ui| {
+                        for (what, keys) in rows {
+                            ui.label(what);
+                            ui.label(RichText::new(format!("{cmd} {keys}")).weak());
+                            ui.end_row();
+                        }
+                    });
+                    buttons(ui, |ui| {
+                        if primary(ui, "Close").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+                Dialog::Message(text) => {
+                    ui.heading("Markup");
+                    ui.label(text.as_str());
+                    buttons(ui, |ui| {
+                        if primary(ui, "Close").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+            }
+        });
         if response.should_close() {
             keep = false;
         }
@@ -1556,23 +1464,30 @@ impl eframe::App for App {
         let pal = theme::palette(self.dark);
         let bar = |m: Margin| Frame::new().fill(pal.chrome).inner_margin(m);
         egui::Panel::top("menu").frame(bar(Margin::symmetric(8, 3))).show(ui, |ui| self.menu(ui));
-        egui::Panel::top("tools").frame(bar(Margin::symmetric(8, 5))).show(ui, |ui| self.toolbar(ui));
-        if self.find.open && !self.source.open {
-            egui::Panel::top("find").frame(bar(Margin::symmetric(10, 5))).show(ui, |ui| self.find_bar(ui));
-        }
-        egui::Panel::bottom("status").frame(bar(Margin::symmetric(12, 3))).show(ui, |ui| self.status(ui));
-        if self.settings.outline {
-            egui::Panel::left("outline")
-                .frame(bar(Margin::symmetric(12, 6)))
-                .default_size(210.0)
-                .resizable(true)
-                .show(ui, |ui| self.outline(ui));
+        if !self.home {
+            egui::Panel::top("tools").frame(bar(Margin::symmetric(8, 5))).show(ui, |ui| self.toolbar(ui));
+            if self.find.open && !self.source.open {
+                egui::Panel::top("find").frame(bar(Margin::symmetric(10, 5))).show(ui, |ui| self.find_bar(ui));
+            }
+            egui::Panel::bottom("status").frame(bar(Margin::symmetric(12, 3))).show(ui, |ui| self.status(ui));
+            if self.settings.outline {
+                egui::Panel::left("outline")
+                    .frame(bar(Margin::symmetric(12, 6)))
+                    .default_size(210.0)
+                    .resizable(true)
+                    .show(ui, |ui| self.outline(ui));
+            }
         }
         egui::CentralPanel::default().frame(Frame::new().fill(pal.canvas)).show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt(self.source.open)
-                .auto_shrink(false)
-                .show(ui, |ui| if self.source.open { self.source_view(ui) } else { self.page(ui) });
+            ScrollArea::vertical().id_salt((self.source.open, self.home)).auto_shrink(false).show(ui, |ui| {
+                if self.home {
+                    self.home_view(ui)
+                } else if self.source.open {
+                    self.source_view(ui)
+                } else {
+                    self.page(ui)
+                }
+            });
         });
         self.dialogs(&ctx);
         self.update_card(&ctx);
@@ -1580,7 +1495,7 @@ impl eframe::App for App {
         let title = {
             let mut s = lock(&self.session);
             let mark = if s.is_dirty() { " (edited)" } else { "" };
-            format!("{}{mark} · Markup", s.name())
+            if self.home { "Home · Markup".to_owned() } else { format!("{}{mark} · Markup", s.name()) }
         };
         if title != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
@@ -1625,13 +1540,6 @@ fn divider(ui: &mut Ui) {
     ui.add_space(3.0);
 }
 
-/// A small heading that starts a group of choices.
-fn section(ui: &mut Ui, name: &str) {
-    ui.add_space(12.0);
-    ui.label(RichText::new(name.to_uppercase()).small().weak());
-    ui.add_space(2.0);
-}
-
 /// The logo mark as a white shape on a clear background, tinted when it is drawn.
 fn load_mark(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let image = image::load_from_memory(include_bytes!("../../../assets/icons/mark.png")).ok()?;
@@ -1643,13 +1551,19 @@ fn load_mark(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 
 fn buttons(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.add_space(12.0);
-    ui.with_layout(Layout::right_to_left(Align::Center), add);
+    // A fixed height keeps the buttons under the content instead of in the middle of the leftover space.
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), add);
 }
 
 fn primary(ui: &mut Ui, text: &str) -> egui::Response {
     let accent = ui.visuals().hyperlink_color;
     let on = if ui.visuals().dark_mode { Color32::BLACK } else { Color32::WHITE };
-    ui.add(Button::new(RichText::new(text).color(on)).fill(accent))
+    // The text color is set for the whole button, because a color on the text alone is overridden.
+    ui.scope(|ui| {
+        ui.visuals_mut().override_text_color = Some(on);
+        ui.add(Button::new(RichText::new(text)).fill(accent))
+    })
+    .inner
 }
 
 #[cfg(test)]
@@ -1832,7 +1746,8 @@ mod tests {
         click_on(&mut h, "Dark");
         assert_eq!(h.state().settings.theme, ThemeMode::Dark);
         assert!(h.state().dark);
-        click_on(&mut h, "Turn typed Markdown into formatting");
+        click_page(&mut h, "Editing");
+        click_switch(&mut h, "Turn typed Markdown into formatting");
         assert!(!h.state().settings.autoformat);
         assert!(!lock(&h.state().session).editor.autoformat);
         click_on(&mut h, "Restore defaults");
@@ -1924,17 +1839,158 @@ mod tests {
         let mut h = window("", Settings::default());
         h.state_mut().dialog = Some(Dialog::Settings);
         h.run_steps(4);
+        click_page(&mut h, "Updates");
         assert!(h.state().settings.check_updates && h.state().settings.install_updates);
         // This copy cannot replace itself, so installing is not offered.
-        click_on(&mut h, "Install updates automatically");
+        click_switch(&mut h, "Install updates automatically");
         assert!(h.state().settings.install_updates);
         h.state_mut().updater.set_kind(update::Kind::Windows);
         h.run_steps(3);
-        click_on(&mut h, "Install updates automatically");
+        click_switch(&mut h, "Install updates automatically");
         assert!(!h.state().settings.install_updates);
-        click_on(&mut h, "Check for updates automatically");
+        click_switch(&mut h, "Check for updates automatically");
         assert!(!h.state().settings.check_updates);
         assert!(!h.state().updater.due(&h.state().settings));
+    }
+
+    #[test]
+    fn the_settings_pages_hold_the_start_up_choices() {
+        let mut h = window("", Settings::default());
+        h.state_mut().settings.recent = vec![PathBuf::from("a.md")];
+        h.state_mut().dialog = Some(Dialog::Settings);
+        h.run_steps(4);
+        click_page(&mut h, "Start up");
+        click_switch(&mut h, "Start on the home page");
+        assert!(!h.state().settings.start_home);
+        click_switch(&mut h, "Show the welcome tour");
+        assert!(h.state().settings.welcomed, "switching the tour card off marks it as taken");
+        click_on(&mut h, "Clear the list");
+        assert!(h.state().settings.recent.is_empty());
+        click_page(&mut h, "AI access");
+        h.get_by_label("Show configuration");
+        click_page(&mut h, "Appearance");
+        h.get_by_label("Light");
+    }
+
+    /// Opens one page of the settings window, found by its role among the names that repeat elsewhere.
+    fn click_page(h: &mut Harness<'static, App>, name: &str) {
+        h.get_by_role_and_label(egui::Role::Tab, name).hover();
+        h.run_steps(30);
+        h.get_by_role_and_label(egui::Role::Tab, name).click();
+        h.run_steps(3);
+    }
+
+    /// Switches are found by their role, since their name is also written beside them.
+    fn click_switch(h: &mut Harness<'static, App>, label: &str) {
+        h.get_by_role_and_label(egui::Role::Switch, label).hover();
+        h.run_steps(30);
+        h.get_by_role_and_label(egui::Role::Switch, label).click();
+        h.run_steps(3);
+    }
+
+    fn note_file(name: &str, text: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("markup-home-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("folder");
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("file");
+        path
+    }
+
+    #[test]
+    fn the_home_page_greets_and_offers_the_ways_to_begin() {
+        let mut h = window("# Mine\n", Settings::default());
+        h.state_mut().go_home();
+        h.run_steps(4);
+        let greeting = h.state().greeting.clone();
+        assert!(!greeting.is_empty() && !h.state().tip.is_empty());
+        h.get_by_label_contains(&greeting);
+        h.get_by_label("New document");
+        h.get_by_label("Open a file");
+        h.get_by_label("Take the tour");
+        assert!(h.query_by_label("Bold").is_none(), "the editing toolbar is not shown");
+        assert_eq!(h.state().settings.last_greeting, greeting, "remembered, so it is not repeated at once");
+        // A new greeting each time the home page opens, never the same twice in a row.
+        for _ in 0..6 {
+            let before = h.state().greeting.clone();
+            h.state_mut().go_home();
+            assert_ne!(h.state().greeting, before);
+        }
+    }
+
+    #[test]
+    fn the_home_page_lists_recent_documents_and_opens_them() {
+        let path = note_file("notes.md", "# From disk\n");
+        let mut h = window("", Settings::default());
+        h.state_mut().settings.recent = vec![path.clone(), PathBuf::from("gone/missing.md")];
+        h.state_mut().go_home();
+        h.run_steps(4);
+        assert!(!h.state().recent[0].missing && h.state().recent[1].missing);
+        h.get_by_label("Open missing.md");
+        click_on(&mut h, "Open notes.md");
+        assert!(!h.state().home, "opening a document leaves the home page");
+        assert_eq!(text(&h), "# From disk\n");
+        assert_eq!(h.state().settings.recent[0], lock(&h.state().session).path.clone().expect("path"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_recent_list_can_be_cleared_from_the_home_page() {
+        let mut h = window("", Settings::default());
+        h.state_mut().settings.recent = vec![PathBuf::from("a.md"), PathBuf::from("b.md")];
+        h.state_mut().go_home();
+        h.run_steps(4);
+        click_on(&mut h, "Clear the list");
+        assert!(h.state().settings.recent.is_empty());
+        assert!(h.state().recent.is_empty());
+    }
+
+    #[test]
+    fn the_home_page_starts_a_new_document_or_the_tour() {
+        let mut h = window("", Settings::default());
+        h.state_mut().go_home();
+        h.run_steps(4);
+        click_on(&mut h, "New document");
+        assert!(!h.state().home);
+        assert_eq!(text(&h), "", "a blank document");
+
+        h.state_mut().go_home();
+        h.run_steps(4);
+        assert!(!h.state().settings.welcomed);
+        click_on(&mut h, "Start the tour");
+        assert!(!h.state().home && h.state().settings.welcomed);
+        assert!(text(&h).starts_with("<div align=\"center\">"), "the welcome page is open");
+
+        h.state_mut().go_home();
+        h.run_steps(4);
+        assert!(h.query_by_label("Start the tour").is_none(), "the tour card is gone once it was taken");
+    }
+
+    #[test]
+    fn the_home_page_can_return_to_the_open_document() {
+        let mut h = window("# Mine\n", Settings::default());
+        lock(&h.state().session).editor.insert_text("x");
+        h.state_mut().go_home();
+        h.run_steps(4);
+        h.get_by_label_contains("Continue with Untitled");
+        click_on(&mut h, "Continue");
+        assert!(!h.state().home);
+        // The shortcut goes back to the home page.
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::H);
+        h.run_steps(4);
+        assert!(h.state().home);
+    }
+
+    #[test]
+    fn the_home_page_points_to_an_update() {
+        let mut h = window("", Settings::default());
+        h.state_mut().go_home();
+        h.run_steps(3);
+        assert!(h.query_by_label("See what is new").is_none());
+        h.state_mut().updater.found(release("9.0.0"));
+        h.state_mut().updater.card_open = false;
+        h.run_steps(4);
+        click_on(&mut h, "See what is new");
+        assert!(h.state().updater.card_open);
     }
 
     #[test]

@@ -60,10 +60,11 @@ Get the latest version from the [releases page](https://github.com/MAGOOSKEE/mar
 
 ### Working
 
+* A home page with your recent documents, a greeting that suits the time of day, and a tip. Markup starts there when it is not opening a file
 * Outline, find and replace, undo and redo, zoom and word count
 * A Markdown source view, and an option to reveal markers on hover
 * Light and dark themes, or follow your system and change with it
-* A settings window for the theme, font, size, zoom and how Markup behaves while you type
+* A settings window with pages for appearance, editing, start up, updates and AI access
 * Lexend by default, or any font on your computer
 * HTML export
 
@@ -134,7 +135,7 @@ Install [Rust](https://rustup.rs), then:
 cargo build -r
 ```
 
-This makes `markup`, the editor, and `markup-mcp`, the MCP server. On macOS, `scripts/bundle-macos.sh` makes `Markup.app`. Linux also needs the development packages for Wayland, xkbcommon and OpenGL. `scripts/package-linux.sh` makes the AppImage.
+This makes `markup`, the editor, and `markup-mcp`, the MCP server. On macOS, `scripts/bundle-macos.sh` makes `Markup.app`. Linux also needs the development packages for Wayland, xkbcommon and OpenGL. `scripts/package-linux.sh` makes the AppImage. The greetings and tips on the home page are in [`assets/messages.txt`](assets/messages.txt). Maintainers can read how releases are built and published in [`docs/releasing.md`](docs/releasing.md).
 
 | Crate | Purpose |
 | :-- | :-- |

@@ -2,12 +2,14 @@
 
 mod app;
 mod control;
+mod greeting;
 mod icons;
 mod session;
 mod settings;
 mod surface;
 mod theme;
 mod update;
+mod widgets;
 
 use eframe::egui;
 
