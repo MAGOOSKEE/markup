@@ -16,3 +16,5 @@ concurrency:
 jobs:
   package:
     uses: ./.github/workflows/package.yml
+    with:
+      macos: true
