@@ -1,8 +1,9 @@
 name: Release
 
-# Releases are made on local computers with scripts/release.sh, so a tag does not start this.
-# To use GitHub's machines instead, run it by hand and choose the tag as the branch or tag to run on.
+# Pushing a tag such as v0.1.1 builds all three platforms and publishes the release.
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:

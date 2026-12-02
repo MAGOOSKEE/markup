@@ -11,12 +11,12 @@ The first release of Markup, a graphical Markdown editor. Downloads are named wi
 * A welcome tour, which you can open from the home page or the Help menu
 * Light, dark or follow the system theme, which changes while Markup is open
 * A settings window with the theme, font, size, zoom, typing behavior, outline and startup choices
-* A redesigned About window with the logo
+* An About window with the logo
 * Update notices that show what is new, with optional automatic downloads and installs
-* Linux downloads are now an AppImage
+* Linux downloads are an AppImage, which can update itself
 * Formatting as you type, a Markdown source view, and optional hover reveal
 * Unedited parts of a file are saved byte for byte
-* Outline, find and replace, light and dark themes, font choice and HTML export
+* Outline, find and replace, font choice and HTML export
 * Optional AI access through an MCP server, off by default
 
 ### Downloads

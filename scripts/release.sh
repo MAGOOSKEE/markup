@@ -1,9 +1,9 @@
 #!/bin/sh
-# Builds packages and publishes releases from local computers, without GitHub Actions.
+# Builds packages and publishes releases from local computers. This is the way to release when
+# GitHub's own build is not wanted. Normally a pushed tag does all of this on GitHub.
 #
 #   sh scripts/release.sh build v0.1.0a      builds the packages this computer can make into dist
 #   sh scripts/release.sh status v0.1.0a     shows which packages are ready
-#   sh scripts/release.sh cloud v0.1.0a      has GitHub build the macOS and Linux packages, and fetches them
 #   sh scripts/release.sh publish v0.1.0a    publishes a GitHub release from the packages in dist
 #
 # Windows packages are built on Windows, the macOS disk image on a Mac and the AppImage on Linux.
@@ -11,7 +11,6 @@
 # of them publishes. Options:
 #   --dry-run        publish: show what would be published, and change nothing
 #   --allow-missing  publish: go ahead even if some platform has no packages
-#   --linux, --macos cloud: build only that platform. Without either, both are built.
 #   --skip-tests     build: skip the format check, lints and tests
 #   --dirty          build: allow uncommitted changes. Such packages cannot be published.
 set -eu
@@ -36,16 +35,12 @@ dry=no
 allow_missing=no
 skip_tests=no
 dirty=no
-want_linux=no
-want_macos=no
 for option in "$@"; do
   case "$option" in
     --dry-run) dry=yes ;;
     --allow-missing) allow_missing=yes ;;
     --skip-tests) skip_tests=yes ;;
     --dirty) dirty=yes ;;
-    --linux) want_linux=yes ;;
-    --macos) want_macos=yes ;;
     *) die "Unknown option: $option" ;;
   esac
 done
@@ -153,41 +148,6 @@ status() {
   done
 }
 
-# Has GitHub's machines build the packages that this computer cannot, then fetches them into dist.
-# This is the only part that uses GitHub Actions minutes. The run builds the commit that is on GitHub.
-cloud() {
-  command -v gh > /dev/null 2>&1 || die "The GitHub CLI (gh) is needed to start a cloud build."
-  [ -z "$(git status --porcelain)" ] || die "There are uncommitted changes. Commit and push them first."
-  head=$(git rev-parse HEAD)
-  remote=$(git ls-remote origin refs/heads/main | cut -f1)
-  [ "$head" = "$remote" ] || die "This commit is not on GitHub's main branch yet. Push it first with: git push origin main"
-  if [ "$want_linux" = no ] && [ "$want_macos" = no ]; then
-    want_linux=yes
-    want_macos=yes
-  fi
-  started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  gh workflow run cloud-build.yml --ref main -f tag="$tag" -f linux="$([ "$want_linux" = yes ] && echo true || echo false)"     -f macos="$([ "$want_macos" = yes ] && echo true || echo false)"
-  run=""
-  tries=0
-  while [ -z "$run" ] && [ "$tries" -lt 30 ]; do
-    sleep 4
-    tries=$((tries + 1))
-    run=$(gh run list --workflow cloud-build.yml --limit 5 --json databaseId,headSha,createdAt       --jq ".[] | select(.headSha == \"$head\" and .createdAt >= \"$started\") | .databaseId" | head -n 1)
-  done
-  [ -n "$run" ] || die "The cloud build did not start. Look at the Actions tab on GitHub."
-  echo "Cloud build started: https://github.com/MAGOOSKEE/markup/actions/runs/$run"
-  gh run watch "$run" --exit-status > /dev/null || die "The cloud build failed. See the run above for the reason."
-  mkdir -p dist
-  for platform in linux macos; do
-    wanted=$([ "$platform" = linux ] && echo "$want_linux" || echo "$want_macos")
-    [ "$wanted" = yes ] || continue
-    for file in $(files_for "$platform"); do rm -f "dist/$file"; done
-    rm -f "dist/BUILD-$platform.txt"
-    gh run download "$run" --name "Markup-$platform" --dir dist
-  done
-  status
-}
-
 publish() {
   [ "$dirty" = no ] || die "--dirty is only for test builds."
   [ -z "$(git status --porcelain)" ] || die "There are uncommitted changes. Commit and push them first."
@@ -231,7 +191,6 @@ publish() {
 case "$command" in
   build) build ;;
   status) status ;;
-  cloud) cloud ;;
   publish) publish ;;
   *) die "Unknown command: $command" ;;
 esac
