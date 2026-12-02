@@ -59,6 +59,14 @@ pub struct Settings {
     pub ai_access: bool,
     /// Set once the welcome page has been shown on its own.
     pub welcomed: bool,
+    /// Whether to look for new versions without being asked.
+    pub check_updates: bool,
+    /// Whether a new version is downloaded when found and installed when Markup closes.
+    pub install_updates: bool,
+    /// When the last check finished, in seconds since 1970.
+    pub last_check: u64,
+    /// A version the user chose not to hear about again.
+    pub skipped_update: String,
     pub recent: Vec<PathBuf>,
 }
 
@@ -74,6 +82,10 @@ impl Default for Settings {
             outline: true,
             ai_access: false,
             welcomed: false,
+            check_updates: true,
+            install_updates: true,
+            last_check: 0,
+            skipped_update: String::new(),
             recent: Vec::new(),
         }
     }

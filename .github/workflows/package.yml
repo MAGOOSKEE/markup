@@ -6,6 +6,10 @@ on:
       macos:
         type: boolean
         default: false
+      release:
+        description: The tag being released, such as v0.1.0a. The program shows it as its version.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -33,6 +37,11 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+      - name: Name the release
+        if: inputs.release != ''
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: echo "MARKUP_RELEASE=${RELEASE#v}" >> "$GITHUB_ENV"
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --component clippy --component rustfmt
@@ -75,15 +84,17 @@ jobs:
           $icon = [System.Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path target/release/markup.exe))
           $pixel = $icon.ToBitmap().GetPixel(16, 4)
           if ($pixel.B -le $pixel.R) { throw "Unexpected icon color $pixel" }
-      - name: Check the Linux install
+      - name: Check the Linux AppImage
         if: runner.os == 'Linux'
         run: |
           desktop-file-validate packaging/linux/markup.desktop
-          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP"
-          PREFIX="$RUNNER_TEMP/installed" sh "$RUNNER_TEMP"/Markup-*/install.sh
-          desktop-file-validate "$RUNNER_TEMP/installed/share/applications/markup.desktop"
-          test -x "$RUNNER_TEMP/installed/bin/markup"
-          test -f "$RUNNER_TEMP/installed/share/icons/hicolor/256x256/apps/markup.png"
+          image=$(ls "$PWD"/dist/Markup-*-linux-x86_64.AppImage)
+          cd "$RUNNER_TEMP"
+          "$image" --appimage-extract > /dev/null
+          test -x squashfs-root/AppRun
+          test -x squashfs-root/usr/bin/markup
+          test -x squashfs-root/usr/bin/markup-mcp
+          test -f squashfs-root/markup.desktop
       - uses: actions/upload-artifact@v7
         with:
           name: Markup-${{ matrix.name }}
@@ -98,6 +109,11 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+      - name: Name the release
+        if: inputs.release != ''
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: echo "MARKUP_RELEASE=${RELEASE#v}" >> "$GITHUB_ENV"
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal

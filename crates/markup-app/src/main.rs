@@ -7,6 +7,7 @@ mod session;
 mod settings;
 mod surface;
 mod theme;
+mod update;
 
 use eframe::egui;
 

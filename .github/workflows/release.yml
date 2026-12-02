@@ -12,6 +12,7 @@ jobs:
     uses: ./.github/workflows/package.yml
     with:
       macos: true
+      release: ${{ github.ref_name }}
 
   publish:
     name: Publish

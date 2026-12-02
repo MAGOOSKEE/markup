@@ -29,4 +29,6 @@ fi
 # Inno Setup wants a Windows style path to the build folder. The switches use dashes
 # because a shell can mistake a leading slash for a path.
 build=$(cd "$target/release" && { pwd -W 2>/dev/null || pwd; })
-(cd packaging/windows && "$iscc" -Qp "-DAppVersion=$version" "-DBuildDir=$build" Markup.iss)
+# The label may carry a letter, as in 0.1.0a. Windows version numbers and file names stay numeric.
+label=${MARKUP_RELEASE:-$version}
+(cd packaging/windows && "$iscc" -Qp "-DAppVersion=$label" "-DNumericVersion=$version" "-DBuildDir=$build" Markup.iss)

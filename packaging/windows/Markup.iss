@@ -4,6 +4,9 @@
 #ifndef AppVersion
   #error AppVersion must be defined, for example /DAppVersion=0.1.0
 #endif
+#ifndef NumericVersion
+  #define NumericVersion AppVersion
+#endif
 #ifndef BuildDir
   #define BuildDir "..\..\target\release"
 #endif
@@ -17,7 +20,7 @@ AppPublisher=MAGOOSKEE
 AppPublisherURL=https://github.com/MAGOOSKEE/markup
 AppSupportURL=https://github.com/MAGOOSKEE/markup
 AppUpdatesURL=https://github.com/MAGOOSKEE/markup/releases
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#NumericVersion}
 DefaultDirName={autopf}\Markup
 DefaultGroupName=Markup
 DisableProgramGroupPage=yes
@@ -25,7 +28,7 @@ UninstallDisplayIcon={app}\markup.exe
 SetupIconFile=Markup.ico
 LicenseFile=..\..\LICENSE.md
 OutputDir=..\..\dist
-OutputBaseFilename=Markup-{#AppVersion}-windows-x86_64-setup
+OutputBaseFilename=Markup-{#NumericVersion}-windows-x86_64-setup
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
@@ -63,3 +66,11 @@ Root: HKA; Subkey: "Software\Classes\Markup.md\shell\open\command"; ValueType: s
 
 [Run]
 Filename: "{app}\markup.exe"; Description: "Start Markup"; Flags: nowait postinstall skipifsilent
+; An update started from inside Markup passes /RELAUNCH=1 to open the new version afterwards.
+Filename: "{app}\markup.exe"; Flags: nowait; Check: StartAgain
+
+[Code]
+function StartAgain: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;

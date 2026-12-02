@@ -11,6 +11,8 @@ The first release of Markup, a graphical Markdown editor. Downloads are named wi
 * Light, dark or follow the system theme, which changes while Markup is open
 * A settings window with the theme, font, size, zoom, typing behavior, outline and startup choices
 * A redesigned About window with the logo
+* Update notices that show what is new, with optional automatic downloads and installs
+* Linux downloads are now an AppImage
 * Formatting as you type, a Markdown source view, and optional hover reveal
 * Unedited parts of a file are saved byte for byte
 * Outline, find and replace, light and dark themes, font choice and HTML export
@@ -23,7 +25,7 @@ The first release of Markup, a graphical Markdown editor. Downloads are named wi
 | macOS 11 or later, Intel and Apple silicon | `Markup-0.1.0-macos-universal.dmg` |
 | Windows 10 or later, 64-bit, installer | `Markup-0.1.0-windows-x86_64-setup.exe` |
 | Windows 10 or later, 64-bit, no install | `Markup-0.1.0-windows-x86_64.zip` |
-| Linux, 64-bit | `Markup-0.1.0-linux-x86_64.tar.gz` |
+| Linux, 64-bit | `Markup-0.1.0-linux-x86_64.AppImage` |
 
 `SHA256SUMS.txt` lists a checksum for each file.
 
@@ -33,3 +35,5 @@ The first release of Markup, a graphical Markdown editor. Downloads are named wi
 * Pictures are shown from disk only, never from the web
 * Raw HTML blocks and footnote definitions are edited as raw text
 * Windows and Linux builds pass the automated tests but have had little hands-on testing
+* Updates are checked against the checksum list on the same release. They are not signed by a separate key
+* Only the Windows setup install, `Markup.app` and the AppImage can replace themselves

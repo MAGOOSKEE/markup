@@ -40,7 +40,7 @@ Get the latest version from the [releases page](https://github.com/MAGOOSKEE/mar
 | **macOS** 11 or later, Intel and Apple silicon | `macos-universal.dmg` | Open it and drag Markup to Applications |
 | **Windows** 10 or later, 64-bit | `windows-x86_64-setup.exe` | Run it and follow the steps. No administrator rights needed |
 | | `windows-x86_64.zip` | Or unzip it anywhere and open `markup.exe` |
-| **Linux**, 64-bit | `linux-x86_64.tar.gz` | Unpack it and run `./install.sh` |
+| **Linux**, 64-bit | `linux-x86_64.AppImage` | Make it executable with `chmod +x`, then run it. Some systems also need `libfuse2` |
 
 > [!NOTE]
 > Releases are not signed by Apple or Microsoft yet, so the first launch shows a warning.
@@ -90,6 +90,21 @@ Use <kbd>⌘</kbd> on macOS and <kbd>Ctrl</kbd> on Windows and Linux.
 
 </details>
 
+## Updates
+
+Markup looks for a newer version on this project's GitHub releases when it starts and every few hours after that. When there is one, a notice shows what is new.
+
+With **Install updates automatically** on, Markup downloads the new version in the background, checks it against the checksum published with that release, and installs it when you close Markup. You can also restart into it from the notice. Both choices, and a **Check now** button, are in **Settings**.
+
+| Copy | What happens |
+| :-- | :-- |
+| Windows, installed with the setup file | Replaces itself |
+| macOS, `Markup.app` | Replaces itself |
+| Linux, the AppImage | Replaces itself |
+| The Windows zip, a machine wide install, or anything else | Shows what is new and opens the download page |
+
+Markup contacts only github.com for this, and sends nothing but a generic program name. Turn off **Check for updates automatically** to stop it.
+
 ## Your files
 
 Markup reads a file into pieces and remembers the original text of each one. Pieces you leave alone are saved exactly as they were. Markdown that Markup does not model, such as raw HTML blocks and footnote definitions, appears as raw text and is kept as it is.
@@ -109,6 +124,7 @@ AI access is **off until you turn it on** in the AI menu, which also shows the c
 * Every edit is one undo step.
 * Every edit names the revision it was based on, so an assistant cannot overwrite changes it has not seen.
 * The channel listens on this computer only, and needs a token stored with your settings.
+* In an AppImage the server is started with `Markup.AppImage --mcp`, and the AI menu shows that configuration.
 
 ## Build it yourself
 
@@ -118,7 +134,7 @@ Install [Rust](https://rustup.rs), then:
 cargo build -r
 ```
 
-This makes `markup`, the editor, and `markup-mcp`, the MCP server. On macOS, `scripts/bundle-macos.sh` makes `Markup.app`. Linux also needs the development packages for Wayland, xkbcommon and OpenGL.
+This makes `markup`, the editor, and `markup-mcp`, the MCP server. On macOS, `scripts/bundle-macos.sh` makes `Markup.app`. Linux also needs the development packages for Wayland, xkbcommon and OpenGL. `scripts/package-linux.sh` makes the AppImage.
 
 | Crate | Purpose |
 | :-- | :-- |

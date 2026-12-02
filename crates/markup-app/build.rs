@@ -1,6 +1,8 @@
 //! Gives the Windows executable its icon and version details.
 
 fn main() {
+    // The release label is baked into the program, so a new label needs a new build.
+    println!("cargo:rerun-if-env-changed=MARKUP_RELEASE");
     println!("cargo:rerun-if-changed=../../packaging/windows/Markup.ico");
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {

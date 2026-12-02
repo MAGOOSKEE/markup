@@ -20,6 +20,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 dirs = "6"
 getrandom = "0.3"
 open = "5"
+ureq = "3.5.2"
+sha2 = "0.11.3"
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["eframe"] }

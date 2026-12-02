@@ -58,4 +58,6 @@ Markup can let an AI assistant read and edit the open document, one undo step at
 
 ## Where to go next
 
+Markup tells you when a new version is out and shows what changed. You can turn that off, or let it install updates by itself, in **Settings**.
+
 Markup lives on [GitHub](https://github.com/MAGOOSKEE/markup), where you can report problems and follow new releases. Happy writing!
