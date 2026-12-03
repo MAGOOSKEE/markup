@@ -54,6 +54,8 @@ pub struct Output {
     pub response: Option<egui::Response>,
     /// A picture that was pasted from the clipboard.
     pub pasted_picture: Option<Arc<egui::ColorImage>>,
+    /// Where the selection starts and ends on the screen, while the small toolbar is wanted for it.
+    pub mini: Option<(Rect, Rect)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -125,6 +127,8 @@ pub struct Surface {
     hovered: Option<usize>,
     /// The next paste leaves out the formatting, because it was asked for from a menu.
     pub plain_paste: bool,
+    /// The selection was made with the mouse and has not been typed over, so the small toolbar fits it.
+    mini_ok: bool,
     pub scroll_to_caret: bool,
     pub scroll_to_block: Option<usize>,
     want_focus: bool,
@@ -268,6 +272,10 @@ impl Surface {
             // The right button keeps the selection when it is pressed inside it, as menus expect.
             ui.memory_mut(|m| m.request_focus(id));
             let pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary));
+            if pressed {
+                // The full menu opens instead.
+                self.mini_ok = false;
+            }
             if let (Some(p), true) = (hover, pressed) {
                 let at = layout.hit(p);
                 let (a, b) = ed.range();
@@ -287,8 +295,10 @@ impl Surface {
                 let at = layout.hit(p);
                 if response.triple_clicked() {
                     ed.select_cell(at);
+                    self.mini_ok = true;
                 } else if response.double_clicked() {
                     ed.select_word(at);
+                    self.mini_ok = true;
                 } else if pressed {
                     let command = ui.input(|i| i.modifiers.command);
                     let link = link_at(ed, at);
@@ -296,8 +306,10 @@ impl Surface {
                         Some(url) if command => out.open_url = Some(url),
                         _ => ed.move_head(at, shift),
                     }
+                    self.mini_ok = shift && ed.has_selection();
                 } else if response.dragged() {
                     ed.move_head(at, true);
+                    self.mini_ok = true;
                 }
                 self.goal_x = None;
             }
@@ -443,6 +455,13 @@ impl Surface {
         if !valid {
             ui.ctx().request_repaint();
         }
+        // The small toolbar waits until the mouse is let go, and until nothing has been typed.
+        // Only a press that began on the page counts. A press on the toolbar itself must not take it away.
+        let dragging = response.is_pointer_button_down_on() || response.dragged();
+        if self.mini_ok && valid && view.active && ed.has_selection() && !dragging {
+            let (a, b) = ed.range();
+            out.mini = Some((layout.caret(a), layout.caret(b)));
+        }
         self.last_head = ed.head;
         self.last_revision = ed.revision;
         self.cache = ordered.into_iter().map(|l| (Arc::as_ptr(&l.block) as usize, l)).collect();
@@ -455,6 +474,11 @@ impl Surface {
         let mut cells = Vec::new();
         let mut edges = Vec::new();
         // Pictures that sit among the text, and are known by now, leave a gap their own size.
+        // In a table a picture has the width of its column, not of the page.
+        let room = match &b.kind {
+            Kind::Table { aligns } => (width / aligns.len().max(1) as f32 - base * 1.4 - 2.0).max(48.0),
+            _ => width,
+        };
         let mut inline: HashMap<String, (egui::TextureId, Vec2)> = HashMap::new();
         if !b.is_literal() && !b.is_void() {
             for run in b.cells.iter().flat_map(|c| &c.runs).filter(|r| r.style.raw) {
@@ -463,7 +487,7 @@ impl Surface {
                     && !inline.contains_key(&found.url)
                     && let Shown::Ready { id, natural } = self.picture_now(ui.ctx(), &found.url, view)
                 {
-                    inline.insert(found.url, (id, inline_size(natural, view.zoom, width)));
+                    inline.insert(found.url, (id, inline_size(natural, view.zoom, room)));
                 }
             }
         }
@@ -696,6 +720,10 @@ impl Surface {
         let mut vertical = false;
         let start_revision = ed.revision;
         for event in events {
+            // Typing or any key puts the small toolbar away, as Word does.
+            if matches!(event, Event::Text(_) | Event::Key { pressed: true, .. } | Event::Paste(_) | Event::Cut) {
+                self.mini_ok = false;
+            }
             match event {
                 Event::Text(t) if self.preedit.is_empty() => ed.insert_text(&t),
                 Event::Paste(t) => {
@@ -1500,6 +1528,11 @@ impl Surface {
     /// Where a caret was last drawn on screen.
     pub fn caret_of(&self, pos: Pos) -> Rect {
         self.carets.get(&(pos.block, pos.off)).copied().unwrap_or(Rect::NOTHING)
+    }
+
+    /// The size of the table that was laid out, if there is one.
+    pub fn table_size(&self) -> Option<Vec2> {
+        self.cache.values().find(|l| matches!(l.block.kind, Kind::Table { .. })).map(|l| l.size)
     }
 
     /// How many pictures are drawn among text in the layouts that are kept.

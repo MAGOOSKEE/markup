@@ -37,6 +37,7 @@ pub const PASTE: &str = "\u{e14f}";
 pub const SELECT_ALL: &str = "\u{e162}";
 pub const LINK_OFF: &str = "\u{e16f}";
 pub const OPEN_LINK: &str = "\u{e89e}";
+pub const TITLE: &str = "\u{e264}";
 pub const CODE_BLOCK: &str = "\u{ead3}";
 pub const RULE: &str = "\u{f108}";
 pub const TABLE: &str = "\u{e265}";

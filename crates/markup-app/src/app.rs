@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 mod context_menu;
 mod home;
+mod mini_toolbar;
 mod settings_view;
 mod web_bar;
 
@@ -1064,6 +1065,12 @@ impl App {
         if let Some(response) = out.response {
             let at = self.menu_at;
             response.context_menu(|ui| self.page_menu(ui, at));
+        }
+        // The small toolbar fades in over a selection made with the mouse, and out again.
+        let wanted = out.mini.filter(|_| self.dialog.is_none());
+        let fade = ui.ctx().animate_bool_with_time(egui::Id::unique("mini-fade"), wanted.is_some(), 0.12);
+        if let Some(ends) = wanted {
+            self.mini_toolbar(ui.ctx(), ui.clip_rect(), ends, fade);
         }
     }
 
@@ -2385,6 +2392,136 @@ mod tests {
         assert!(h.state().surface.picture_loaded(&dir.join("badge.svg")));
         assert_eq!(h.state().surface.inline_pictures(), 1);
         assert!(h.query_by_label("Load pictures").is_none(), "nothing on the web, so nothing to ask");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Selects with the mouse as a person does: press, move, and let go.
+    fn drag_select(h: &mut Harness<'static, App>, block: usize, from: usize, to: usize, release: bool) {
+        let (a, b) = (at(h, block, from), at(h, block, to));
+        h.event(egui::Event::PointerMoved(a));
+        h.run_steps(2);
+        let modifiers = Modifiers::default();
+        let button = egui::PointerButton::Primary;
+        h.event(egui::Event::PointerButton { pos: a, button, pressed: true, modifiers });
+        h.run_steps(2);
+        h.event(egui::Event::PointerMoved(b));
+        h.run_steps(2);
+        if release {
+            h.event(egui::Event::PointerButton { pos: b, button, pressed: false, modifiers });
+        }
+        h.run_steps(30);
+    }
+
+    /// How many buttons carry this name, the main toolbar's and the small toolbar's.
+    fn buttons_named(h: &Harness<'static, App>, name: &str) -> usize {
+        h.query_all_by_label(name).count()
+    }
+
+    #[test]
+    fn a_selection_made_with_the_mouse_brings_up_a_small_toolbar_that_formats_it() {
+        let mut h = window("one two three\n", Settings { outline: false, ..Settings::default() });
+        assert_eq!(buttons_named(&h, "Bold"), 1, "only the main toolbar");
+        // While the button is down the selection is still being made.
+        drag_select(&mut h, 0, 4, 7, false);
+        assert_eq!(buttons_named(&h, "Bold"), 1, "not yet, the mouse is still down");
+        h.event(egui::Event::PointerButton {
+            pos: at(&h, 0, 7),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::default(),
+        });
+        h.run_steps(30);
+        assert_eq!(buttons_named(&h, "Bold"), 2, "once it is let go");
+        for name in
+            ["Italic", "Strikethrough", "Inline code", "Link", "Bulleted list", "Numbered list", "Quote", "Alignment"]
+        {
+            assert_eq!(buttons_named(&h, name), 2, "{name} is on both");
+        }
+        click_item(&mut h, "Bold");
+        assert_eq!(text(&h), "one **two** three\n");
+        assert_eq!(buttons_named(&h, "Bold"), 2, "it stays while the words stay selected");
+
+        // Typing puts it away.
+        h.event(egui::Event::Text("x".into()));
+        h.run_steps(30);
+        assert_eq!(buttons_named(&h, "Bold"), 1);
+    }
+
+    #[test]
+    fn the_small_toolbar_changes_the_style_and_the_list_of_the_selected_line() {
+        let mut h = window("one two three\n", Settings { outline: false, ..Settings::default() });
+        drag_select(&mut h, 0, 0, 3, true);
+        assert_eq!(buttons_named(&h, "Text style"), 2);
+        click_item(&mut h, "Text style");
+        click_item(&mut h, "Heading 2");
+        assert_eq!(text(&h), "## one two three\n");
+        click_item(&mut h, "Bulleted list");
+        assert_eq!(text(&h), "- one two three\n");
+    }
+
+    #[test]
+    fn the_small_toolbar_comes_only_from_the_mouse_and_gives_way_to_the_full_menu() {
+        let mut h = window("one two three\n", Settings { outline: false, ..Settings::default() });
+        // A selection made by the program, as find or an assistant does, is not a reason to show it.
+        lock(&h.state().session).editor.select(Pos::new(0, 0, 0), Pos::new(0, 0, 3));
+        h.run_steps(30);
+        assert_eq!(buttons_named(&h, "Bold"), 1);
+        // Nor is one made with the keyboard.
+        lock(&h.state().session).editor.collapse(Pos::new(0, 0, 0));
+        h.event(egui::Event::Key {
+            key: Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        });
+        h.run_steps(30);
+        assert!(lock(&h.state().session).editor.has_selection());
+        assert_eq!(buttons_named(&h, "Bold"), 1);
+
+        drag_select(&mut h, 0, 4, 7, true);
+        assert_eq!(buttons_named(&h, "Bold"), 2);
+        // The right button asks for the full menu instead, and the small one is put away.
+        right_click(&mut h, 0, 5);
+        h.get_by_label_contains("Paste as plain text");
+        assert_eq!(buttons_named(&h, "Bold"), 1);
+        // Clicking away removes the selection and so the toolbar.
+        h.key_press(Key::Escape);
+        h.run_steps(5);
+        drag_select(&mut h, 0, 0, 3, true);
+        assert_eq!(buttons_named(&h, "Bold"), 2);
+        h.event(egui::Event::PointerButton {
+            pos: at(&h, 0, 12),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::default(),
+        });
+        h.run_steps(30);
+        assert_eq!(buttons_named(&h, "Bold"), 1);
+    }
+
+    #[test]
+    fn a_picture_in_a_table_cell_is_sized_to_its_column_and_the_table_fits_the_page() {
+        let dir = std::env::temp_dir().join(format!("markup-table-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("folder");
+        for name in ["a.png", "b.png"] {
+            image::RgbaImage::from_pixel(1100, 720, image::Rgba([30, 40, 90, 255]))
+                .save(dir.join(name))
+                .expect("picture");
+        }
+        let page = "| One | Two |\n|---|---|\n| ![a](a.png) | ![b](b.png) |\n";
+        let path = dir.join("page.md");
+        std::fs::write(&path, page).expect("page");
+        let mut h = window("", Settings { outline: false, ..Settings::default() });
+        h.state_mut().load(&path);
+        h.run_steps(30);
+        assert_eq!(h.state().surface.inline_pictures(), 2, "both pictures are drawn in their cells");
+        let table = h.state().surface.table_size().expect("a table");
+        // The page is about 670 points wide. Two pictures of 1100 by 720 must each get half of it.
+        assert!(table.x <= 672.0, "the table fits the page: {table:?}");
+        assert!(table.y < 360.0, "and its row is as tall as one scaled picture, not as the original: {table:?}");
+        assert!(table.y > 150.0, "and the pictures are not squeezed away: {table:?}");
+        assert_eq!(text(&h), page);
         let _ = std::fs::remove_dir_all(dir);
     }
 

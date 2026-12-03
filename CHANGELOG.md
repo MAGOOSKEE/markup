@@ -11,6 +11,8 @@
 * Pictures from the web, such as badges, can be loaded after you agree. A bar on the page asks, like a mail program does, and you can load them for that document or always from a site. Settings has the choice of asking, never or always, and the list of sites you trust
 * Drawings (SVG) are shown, both on this computer and from the web, including the text in them
 * Pictures that sit among text, such as a row of badges, are drawn there instead of shown as labels
+* Pictures in a table cell are sized to their column, so a table of screenshots fits the page
+* Selecting text with the mouse brings up a small toolbar over it, as in Word, with the text style, bold, italic, strikethrough, code, link, lists, quote and alignment. The right-click menu still has everything
 
 ### Known limits
 

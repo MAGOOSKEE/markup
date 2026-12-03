@@ -57,6 +57,7 @@ Get the latest version from the [releases page](https://github.com/MAGOOSKEE/mar
 * Quotes, code blocks, pictures and horizontal lines
 * Pages written for GitHub: pictures with an HTML width, centered blocks, alert boxes such as `> [!NOTE]`, badges and tables with pictures
 * Copy and paste with other programs, including pictures, and a right-click menu with formatting, alignment, text size and more
+* A small toolbar over text you select with the mouse, for the formatting you reach for most
 * Drawings (SVG) and pictures from the web, including a row of badges, shown in the page. Web pictures wait for your agreement, as in a mail program
 * Paragraphs, headings and pictures can sit on the left, in the middle or on the right. The side is saved as a `<div align="center">` wrapper, so other Markdown viewers such as GitHub show it too
 * Markdown typed by hand turns into formatting, so `## ` makes a heading and `**bold**` makes **bold**
