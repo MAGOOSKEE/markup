@@ -24,6 +24,23 @@ pub struct View<'a> {
     pub folder: Option<&'a Path>,
     /// Keeps the keyboard with the page unless a dialog is open.
     pub active: bool,
+    /// Which pictures from the web may be loaded.
+    pub web: WebRule<'a>,
+}
+
+/// Which pictures from the web the person has agreed to load. By default none.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct WebRule<'a> {
+    /// Every picture, for this document.
+    pub all: bool,
+    /// Pictures on these computers, always.
+    pub hosts: &'a [String],
+}
+
+impl WebRule<'_> {
+    pub fn allows(&self, url: &str) -> bool {
+        self.all || markup_core::web_host(url).is_some_and(|host| self.hosts.contains(&host))
+    }
 }
 
 #[derive(Default)]
@@ -31,6 +48,12 @@ pub struct Output {
     pub open_url: Option<String>,
     pub edit_link: bool,
     pub focused: bool,
+    /// Where the right mouse button was pressed, in the document.
+    pub secondary: Option<Pos>,
+    /// The page itself, so that the window can attach a context menu to it.
+    pub response: Option<egui::Response>,
+    /// A picture that was pasted from the clipboard.
+    pub pasted_picture: Option<Arc<egui::ColorImage>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -40,6 +63,9 @@ struct CacheKey {
     font: u64,
     color: Color32,
     reveal: bool,
+    /// Changes when a picture arrives or the rules for the web change, since text that holds
+    /// pictures is laid out differently once they are known.
+    pictures: u64,
 }
 
 /// Displayed ranges drawn as code (true) or as a link (false).
@@ -60,10 +86,25 @@ struct Laid {
     cells: Vec<Cell>,
     /// Inner column borders of a table.
     edges: Vec<f32>,
+    /// The pictures drawn among the text of this block, by address, and the size each is drawn at.
+    pictures: HashMap<String, (egui::TextureId, Vec2)>,
 }
 
 enum Picture {
-    Ready(egui::TextureHandle),
+    Ready { texture: egui::TextureHandle, natural: Vec2 },
+    Missing,
+}
+
+/// What there is to show for a picture at this moment.
+enum Shown {
+    Ready {
+        id: egui::TextureId,
+        natural: Vec2,
+    },
+    Loading,
+    /// On the web, and not allowed to load yet.
+    Blocked,
+    Failed(String),
     Missing,
 }
 
@@ -74,10 +115,16 @@ pub struct Surface {
     /// every cached layout points at glyphs that have moved.
     sentinel: Option<Arc<Galley>>,
     pictures: HashMap<PathBuf, Picture>,
+    web: crate::web::Fetcher,
+    /// The rules for the web that the layouts were made under.
+    web_rule: Option<(bool, Vec<String>)>,
+    pictures_version: u64,
     /// Horizontal position kept while moving up and down.
     goal_x: Option<f32>,
     preedit: String,
     hovered: Option<usize>,
+    /// The next paste leaves out the formatting, because it was asked for from a menu.
+    pub plain_paste: bool,
     pub scroll_to_caret: bool,
     pub scroll_to_block: Option<usize>,
     want_focus: bool,
@@ -105,6 +152,33 @@ impl Surface {
 
     pub fn forget_pictures(&mut self) {
         self.pictures.clear();
+        self.web.clear();
+        self.pictures_version += 1;
+    }
+
+    #[cfg(test)]
+    pub fn use_web_policy(&mut self, policy: crate::web::Policy) {
+        self.web.set_policy(policy);
+    }
+
+    /// Why a picture from the web failed, for tests.
+    #[cfg(test)]
+    pub fn web_failure(&self, url: &str) -> Option<String> {
+        match self.web.state(url) {
+            Some(crate::web::State::Failed(reason)) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
+    /// How a picture from the web stands, as text, for tests.
+    #[cfg(test)]
+    pub fn web_state(&self, url: &str) -> &'static str {
+        match self.web.state(url) {
+            None => "unknown",
+            Some(crate::web::State::Loading) => "loading",
+            Some(crate::web::State::Ready { .. }) => "ready",
+            Some(crate::web::State::Failed(_)) => "failed",
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui, ed: &mut Editor, view: &View) -> Output {
@@ -117,6 +191,15 @@ impl Surface {
         let text_w = page_w - 2.0 * margin;
         let base = view.size * z;
 
+        // Pictures arrive in the background, and a change of rules decides what may be asked for.
+        if self.web.poll(ui.ctx()) {
+            self.pictures_version += 1;
+        }
+        let rule = (view.web.all, view.web.hosts.to_vec());
+        if self.web_rule.as_ref() != Some(&rule) {
+            self.web_rule = Some(rule);
+            self.pictures_version += 1;
+        }
         let probe = ui.fonts_mut(|f| f.layout_no_wrap("sentinel".into(), FontId::proportional(1.0), Color32::BLACK));
         if self.sentinel.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &probe)) {
             self.cache.clear();
@@ -140,6 +223,7 @@ impl Surface {
                 font: view.font_version,
                 color: view.palette.text,
                 reveal,
+                pictures: self.pictures_version,
             };
             // Keyed by address. The cache holds the block, so an address is never reused.
             let laid = match self.cache.remove(&(Arc::as_ptr(&b) as usize)) {
@@ -180,7 +264,19 @@ impl Surface {
         let pointer = response.interact_pointer_pos();
         let hover = response.hover_pos();
         self.hovered = hover.and_then(|p| layout.block_at(p));
-        if let (Some(p), true) = (pointer, response.is_pointer_button_down_on() || response.clicked()) {
+        if ui.input(|i| i.pointer.secondary_down()) {
+            // The right button keeps the selection when it is pressed inside it, as menus expect.
+            ui.memory_mut(|m| m.request_focus(id));
+            let pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary));
+            if let (Some(p), true) = (hover, pressed) {
+                let at = layout.hit(p);
+                let (a, b) = ed.range();
+                if !(ed.has_selection() && a <= at && at <= b) {
+                    ed.move_head(at, false);
+                }
+                out.secondary = Some(at);
+            }
+        } else if let (Some(p), true) = (pointer, response.is_pointer_button_down_on() || response.clicked()) {
             ui.memory_mut(|m| m.request_focus(id));
             let pressed = ui.input(|i| i.pointer.primary_pressed());
             let shift = ui.input(|i| i.modifiers.shift);
@@ -257,6 +353,18 @@ impl Surface {
                 paint_marker(&p, ed, i, laid, origin + vec2(0.0, at.top), at.left, base, pal);
             }
             paint_quote(&p, &layout, &ordered, i, origin.x, base, pal);
+            if let (Some(kind), true) = (laid.block.alert_kind(), has_title(&laid.block)) {
+                let color = alert_color(kind, pal);
+                let at = o + vec2(base * 0.1, base * 0.25);
+                p.text(at, egui::Align2::LEFT_TOP, alert_icon(kind), FontId::new(base * 1.15, family("icons")), color);
+                p.text(
+                    at + vec2(base * 1.5, base * 0.08),
+                    egui::Align2::LEFT_TOP,
+                    kind.title(),
+                    FontId::new(base * 0.95, family("semibold")),
+                    color,
+                );
+            }
             for (a, b) in view.matches.iter().filter(|m| valid && m.0.block == i) {
                 if let Some(cell) = laid.cells.get(a.cell) {
                     paint_range(&p, cell, o, a.off..b.off, pal.found, false);
@@ -282,6 +390,7 @@ impl Surface {
                         }
                         p.galley(o + c.rect.min.to_vec2(), c.galley.clone(), pal.text);
                     }
+                    paint_inline_pictures(&p, laid, o);
                 }
             }
         }
@@ -337,6 +446,7 @@ impl Surface {
         self.last_head = ed.head;
         self.last_revision = ed.revision;
         self.cache = ordered.into_iter().map(|l| (Arc::as_ptr(&l.block) as usize, l)).collect();
+        out.response = Some(response);
         out
     }
 
@@ -344,8 +454,22 @@ impl Surface {
         let reveal = key.reveal;
         let mut cells = Vec::new();
         let mut edges = Vec::new();
+        // Pictures that sit among the text, and are known by now, leave a gap their own size.
+        let mut inline: HashMap<String, (egui::TextureId, Vec2)> = HashMap::new();
+        if !b.is_literal() && !b.is_void() {
+            for run in b.cells.iter().flat_map(|c| &c.runs).filter(|r| r.style.raw) {
+                if let Some(found) = markup_core::parse::inline_picture(&run.text)
+                    && !found.url.is_empty()
+                    && !inline.contains_key(&found.url)
+                    && let Shown::Ready { id, natural } = self.picture_now(ui.ctx(), &found.url, view)
+                {
+                    inline.insert(found.url, (id, inline_size(natural, view.zoom, width)));
+                }
+            }
+        }
+        let sizes: HashMap<String, Vec2> = inline.iter().map(|(url, (_, size))| (url.clone(), *size)).collect();
         let make = |text: &RichText, w: f32, size: f32, bold: bool, align: Align, reveal: bool, prefix: &str| {
-            let (mut job, map, decor) = job(text, size, bold, b.is_literal(), reveal, prefix, view);
+            let (mut job, map, decor) = job(text, size, bold, b.is_literal(), reveal, prefix, view, &sizes);
             job.wrap.max_width = w;
             job.halign = align;
             (ui.fonts_mut(|f| f.layout_job(job)), map, decor)
@@ -399,12 +523,14 @@ impl Surface {
                 cells.push(Cell { rect: Rect::from_min_size(Pos2::ZERO, vec2(1.0, base)), galley: g, map, decor });
                 vec2(width, base * 1.4)
             }
-            Kind::Image { url, .. } => {
+            Kind::Image { url, width: wanted, .. } => {
                 let (g, map, decor) = make(&b.cells[0], width, base * 0.9, false, Align::LEFT, false, "");
-                let dims = match self.picture(ui, url, view.folder) {
-                    Some(Picture::Ready(t)) => {
-                        let s = t.size_vec2() * view.zoom;
-                        s * (width / s.x).min(1.0)
+                let dims = match self.picture_now(ui.ctx(), url, view) {
+                    Shown::Ready { natural, .. } => {
+                        let s = natural * view.zoom;
+                        // A width given in the HTML counts, and nothing is ever wider than the page.
+                        let want = wanted.map_or(s.x, |w| w as f32 * view.zoom);
+                        s * (want.min(width) / s.x)
                     }
                     _ => vec2(width.min(base * 28.0), base * 4.2),
                 };
@@ -455,40 +581,66 @@ impl Surface {
                 vec2(width, h + under)
             }
         };
-        Laid { block: b.clone(), key, size, cells, edges }
+        // The title of an alert sits above its first block.
+        let title = if has_title(b) { base * 1.9 } else { 0.0 };
+        for cell in &mut cells {
+            cell.rect = cell.rect.translate(vec2(0.0, title));
+        }
+        let size = vec2(size.x, size.y + title);
+        Laid { block: b.clone(), key, size, cells, edges, pictures: inline }
     }
 
-    fn picture(&mut self, ui: &Ui, url: &str, folder: Option<&Path>) -> Option<&Picture> {
-        // Pictures are only read from disk, apart from the icon the welcome page shows.
-        // Nothing is fetched from the network.
+    /// How a picture stands now, whether it is on this computer, built in, or on the web. A picture
+    /// from the web is only asked for once the rules allow it.
+    fn picture_now(&mut self, ctx: &egui::Context, url: &str, view: &View) -> Shown {
+        if let Some(address) = markup_core::web_address(url) {
+            if !view.web.allows(&address) {
+                return Shown::Blocked;
+            }
+            return match self.web.request(ctx, &address) {
+                crate::web::State::Loading => Shown::Loading,
+                crate::web::State::Ready { texture, natural } => Shown::Ready { id: texture.id(), natural: *natural },
+                crate::web::State::Failed(reason) => Shown::Failed(reason.clone()),
+            };
+        }
+        match self.local_picture(ctx, url, view.folder) {
+            Some(Picture::Ready { texture, natural }) => Shown::Ready { id: texture.id(), natural: *natural },
+            _ => Shown::Missing,
+        }
+    }
+
+    /// A picture on this computer, or the icon that is built in. Files are read with a size limit.
+    fn local_picture(&mut self, ctx: &egui::Context, url: &str, folder: Option<&Path>) -> Option<&Picture> {
         let builtin = url == BUILTIN_ICON;
-        if !builtin && (url.contains("://") || url.starts_with("data:") || url.starts_with("//")) {
+        if !builtin && url.starts_with("data:") {
             return None;
         }
         let path = PathBuf::from(url.replace("%20", " "));
         let path = if builtin || path.is_absolute() { path } else { folder?.join(path) };
         if !self.pictures.contains_key(&path) {
             let load = || {
-                let mut img = if builtin {
-                    image::load_from_memory(include_bytes!("../../../assets/icons/app.png")).ok()?.thumbnail(128, 128)
+                let (image, natural) = if builtin {
+                    let icon = image::load_from_memory(include_bytes!("../../../assets/icons/app.png"))
+                        .ok()?
+                        .thumbnail(128, 128)
+                        .to_rgba8();
+                    let size = [icon.width() as usize, icon.height() as usize];
+                    (egui::ColorImage::from_rgba_unmultiplied(size, &icon), vec2(size[0] as f32, size[1] as f32))
                 } else {
-                    let mut reader = image::ImageReader::open(&path).ok()?.with_guessed_format().ok()?;
-                    let mut limits = image::Limits::default();
-                    limits.max_image_width = Some(12_000);
-                    limits.max_image_height = Some(12_000);
-                    limits.max_alloc = Some(256 * 1024 * 1024);
-                    reader.limits(limits);
-                    reader.decode().ok()?
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    std::fs::File::open(&path)
+                        .ok()?
+                        .take(crate::pictures::MAX_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .ok()?;
+                    let decoded = crate::pictures::decode(&bytes).ok()?;
+                    (decoded.image, decoded.natural)
                 };
-                if img.width() > 2048 || img.height() > 2048 {
-                    img = img.thumbnail(2048, 2048);
-                }
-                let img = img.to_rgba8();
-                let size = [img.width() as usize, img.height() as usize];
-                let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &img);
-                Some(ui.ctx().load_texture(path.to_string_lossy(), pixels, egui::TextureOptions::LINEAR))
+                let texture = ctx.load_texture(path.to_string_lossy(), image, egui::TextureOptions::LINEAR);
+                Some(Picture::Ready { texture, natural })
             };
-            let picture = load().map_or(Picture::Missing, Picture::Ready);
+            let picture = load().unwrap_or(Picture::Missing);
             self.pictures.insert(path.clone(), picture);
         }
         self.pictures.get(&path)
@@ -506,9 +658,10 @@ impl Surface {
         view: &View,
     ) {
         let pal = &view.palette;
-        if let Some(Picture::Ready(t)) = self.picture(ui, url, view.folder) {
+        let shown = self.picture_now(ui.ctx(), url, view);
+        if let Shown::Ready { id, .. } = shown {
             let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-            p.image(t.id(), rect, uv, Color32::WHITE);
+            p.image(id, rect, uv, Color32::WHITE);
             return;
         }
         p.rect(rect, 4.0, pal.code_bg, Stroke::new(1.0, pal.line), StrokeKind::Inside);
@@ -525,7 +678,13 @@ impl Surface {
             p.layout_job(job)
         };
         let a = line(title, base * 0.9, pal.text);
-        let b = line(url.to_owned(), base * 0.75, pal.muted);
+        let note = match &shown {
+            Shown::Blocked => format!("From the web. Not loaded yet. {url}"),
+            Shown::Loading => format!("Loading... {url}"),
+            Shown::Failed(reason) => format!("{reason} {url}"),
+            _ => url.to_owned(),
+        };
+        let b = line(note, base * 0.75, pal.muted);
         p.galley(left + x - vec2(0.0, a.size().y), a, pal.text);
         p.galley(left + x + vec2(0.0, 2.0), b, pal.muted);
     }
@@ -540,12 +699,13 @@ impl Surface {
             match event {
                 Event::Text(t) if self.preedit.is_empty() => ed.insert_text(&t),
                 Event::Paste(t) => {
-                    if ui.input(|i| i.modifiers.shift) {
+                    if ui.input(|i| i.modifiers.shift) || std::mem::take(&mut self.plain_paste) {
                         ed.paste_plain(&t)
                     } else {
                         ed.paste(&t)
                     }
                 }
+                Event::PasteImage(image) => out.pasted_picture = Some(image),
                 Event::Copy => {
                     if let Some(t) = ed.copy() {
                         ui.ctx().copy_text(t);
@@ -706,6 +866,7 @@ fn gap(a: &Block, b: &Block, base: f32) -> f32 {
 }
 
 /// Builds the text to display. With `reveal`, Markdown markers are included.
+#[expect(clippy::too_many_arguments)]
 fn job(
     text: &RichText,
     size: f32,
@@ -714,12 +875,13 @@ fn job(
     reveal: bool,
     prefix: &str,
     view: &View,
+    pictures: &HashMap<String, Vec2>,
 ) -> (LayoutJob, Option<Vec<usize>>, Decor) {
     let pal = &view.palette;
     let mut job = LayoutJob { break_on_newline: true, ..LayoutJob::default() };
     let mut map = Vec::new();
     let mut decor = Vec::new();
-    let mut note = |s: &Style, at: usize, n: usize| {
+    let note = |decor: &mut Decor, s: &Style, at: usize, n: usize| {
         if (s.code || s.raw) && !literal {
             decor.push((at..at + n, true));
         }
@@ -727,7 +889,8 @@ fn job(
             decor.push((at..at + n, false));
         }
     };
-    let format = |s: &Style| {
+    let format_at = |s: &Style, scale: f32| {
+        let size = size * scale;
         let bold = s.bold || heading;
         let mono = literal || s.code || s.raw;
         let face = match (mono, bold, s.italic) {
@@ -763,6 +926,7 @@ fn job(
             ..TextFormat::default()
         }
     };
+    let format = |s: &Style| format_at(s, 1.0);
     let marker = || TextFormat { color: pal.muted, ..format(&Style::default()) };
     if reveal && !literal {
         let mut off = 0;
@@ -786,7 +950,7 @@ fn job(
             }
             job.append(&run.text, 0.0, format(s));
             let n = run.text.chars().count();
-            note(s, map.len(), n);
+            note(&mut decor, s, map.len(), n);
             map.extend(off..off + n);
             off += n;
             for (mark, d) in table.iter().rev() {
@@ -804,25 +968,261 @@ fn job(
         }
         return (job, Some(map), decor);
     }
-    let mut at = 0;
+    // Pictures written inline show as a small label, and HTML tags such as <sub> are applied
+    // instead of shown. The text underneath is not changed, only what is drawn.
+    let mut changed = false;
+    let mut open: Vec<Tag> = Vec::new();
+    let mut off = 0;
     for run in &text.runs {
-        job.append(&run.text, 0.0, format(&run.style));
         let n = run.text.chars().count();
-        note(&run.style, at, n);
-        at += n;
+        let shown = job.text.chars().count();
+        if run.style.raw && !literal {
+            if let Some(tag) = html_tag(&run.text) {
+                changed = true;
+                match tag {
+                    HtmlTag::Open(t) => open.push(t),
+                    HtmlTag::Close(t) => {
+                        if let Some(i) = open.iter().rposition(|x| *x == t) {
+                            open.remove(i);
+                        }
+                    }
+                    HtmlTag::Other => {}
+                }
+                off += n;
+                continue;
+            }
+            if let Some(found) = markup_core::parse::inline_picture(&run.text)
+                && let Some(size) = pictures.get(&found.url)
+            {
+                // Two invisible marks with the picture's own width between them. The marks are
+                // there so that centering and wrapping count the picture as a part of the line.
+                changed = true;
+                let mark = TextFormat {
+                    font_id: FontId::proportional(1.0),
+                    color: Color32::TRANSPARENT,
+                    line_height: Some(size.y),
+                    valign: Align::Center,
+                    ..TextFormat::default()
+                };
+                job.append(".", 0.0, mark.clone());
+                job.append(".", size.x, mark);
+                map.extend([off, off]);
+                off += n;
+                continue;
+            }
+            if let Some((label, from)) = picture_label(&run.text) {
+                changed = true;
+                let icon = TextFormat {
+                    font_id: FontId::new(size * 1.05, family("icons")),
+                    color: pal.muted,
+                    ..format(&Style::default())
+                };
+                job.append(icons::IMAGE, 0.0, icon);
+                job.append(" ", 0.0, format(&Style::default()));
+                map.extend([off, off]);
+                let kept = label.chars().count();
+                let colored = Style { link: run.style.link.clone(), raw: true, ..Style::default() };
+                let mut look = format(&colored);
+                look.font_id = FontId::new(size * 0.95, family("page"));
+                job.append(&label, 0.0, look);
+                match from {
+                    Some(start) => map.extend((0..kept).map(|i| off + start + i)),
+                    None => map.extend((0..kept).map(|_| off)),
+                }
+                decor.push((shown..shown + 2 + kept, true));
+                if run.style.link.is_some() {
+                    decor.push((shown + 2..shown + 2 + kept, false));
+                }
+                off += n;
+                continue;
+            }
+        }
+        let mut style = run.style.clone();
+        let mut scale = 1.0;
+        for tag in &open {
+            match tag {
+                Tag::Bold => style.bold = true,
+                Tag::Italic => style.italic = true,
+                Tag::Code => style.code = true,
+                Tag::Strike => style.strike = true,
+                Tag::Small => scale = 0.8,
+                Tag::Link => {
+                    style.link =
+                        style.link.take().or(Some(markup_core::Link { url: String::new(), title: String::new() }))
+                }
+            }
+        }
+        job.append(&run.text, 0.0, format_at(&style, scale));
+        map.extend(off..off + n);
+        note(&mut decor, &style, shown, n);
+        off += n;
     }
+    map.push(off);
     if text.is_empty() {
         // Keeps the line height of an empty block. The caret stays at offset zero.
         job.append("", 0.0, format(&Style::default()));
         job.first_row_min_height = size * if heading { 1.3 } else { 1.6 };
     }
-    (job, None, decor)
+    (job, changed.then_some(map), decor)
+}
+
+/// A look that an HTML tag gives to the text between it and its closing tag.
+#[derive(Clone, Copy, PartialEq)]
+enum Tag {
+    Bold,
+    Italic,
+    Code,
+    Strike,
+    Small,
+    Link,
+}
+
+enum HtmlTag {
+    Open(Tag),
+    Close(Tag),
+    /// A tag that has no look of its own, such as a comment. It is simply not drawn.
+    Other,
+}
+
+/// What an inline tag is, if the text is exactly one tag. Pictures are not tags in this sense.
+fn html_tag(text: &str) -> Option<HtmlTag> {
+    let t = text.trim();
+    if !t.starts_with('<') || !t.ends_with('>') || t.contains('\n') {
+        return None;
+    }
+    if t.starts_with("<!--") {
+        return Some(HtmlTag::Other);
+    }
+    let inner = &t[1..t.len() - 1];
+    let closing = inner.starts_with('/');
+    let name =
+        inner.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next()?.to_ascii_lowercase();
+    let tag = match name.as_str() {
+        "b" | "strong" => Tag::Bold,
+        "i" | "em" | "cite" | "var" => Tag::Italic,
+        "code" | "kbd" | "samp" | "tt" => Tag::Code,
+        "s" | "del" | "strike" => Tag::Strike,
+        "sub" | "sup" | "small" => Tag::Small,
+        "a" => Tag::Link,
+        "img" => return None,
+        n if n.chars().all(|c| c.is_ascii_alphanumeric()) && !n.is_empty() => return Some(HtmlTag::Other),
+        _ => return None,
+    };
+    Some(if closing { HtmlTag::Close(tag) } else { HtmlTag::Open(tag) })
+}
+
+/// The words to show for a picture that sits among text, and where they start in the
+/// original, if they are a part of it. The address and the markup around it are not shown.
+fn picture_label(text: &str) -> Option<(String, Option<usize>)> {
+    if let Some(rest) = text.strip_prefix("![")
+        && let Some(end) = rest.find("](")
+    {
+        let alt = &rest[..end];
+        return Some(if alt.is_empty() { ("picture".to_owned(), None) } else { (alt.to_owned(), Some(2)) });
+    }
+    if text.to_ascii_lowercase().starts_with("<img") {
+        for quote in ['"', '\''] {
+            let key = format!("alt={quote}");
+            if let Some(at) = text.find(&key) {
+                let rest = &text[at + key.len()..];
+                if let Some(end) = rest.find(quote) {
+                    let alt = rest[..end].trim();
+                    return Some((if alt.is_empty() { "picture".to_owned() } else { alt.to_owned() }, None));
+                }
+            }
+        }
+        return Some(("picture".to_owned(), None));
+    }
+    None
+}
+
+/// The size a picture is drawn at when it sits among text. It is its own size, never wider than the line.
+fn inline_size(natural: Vec2, zoom: f32, room: f32) -> Vec2 {
+    let size = natural * zoom;
+    size * (room / size.x).min(1.0)
+}
+
+/// Draws the pictures of a block into the gaps that were left for them in its text.
+fn paint_inline_pictures(p: &egui::Painter, laid: &Laid, o: Pos2) {
+    if laid.pictures.is_empty() {
+        return;
+    }
+    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    for (cell, text) in laid.cells.iter().zip(&laid.block.cells) {
+        let mut off = 0;
+        for run in &text.runs {
+            let n = run.text.chars().count();
+            if run.style.raw
+                && let Some(found) = markup_core::parse::inline_picture(&run.text)
+                && let Some((id, size)) = laid.pictures.get(&found.url)
+            {
+                // The second mark sits just after the gap.
+                let after = cell.galley.pos_from_cursor(CCursor::new(cell.to_display(off)));
+                let min = o + cell.rect.min.to_vec2() + vec2(after.min.x - size.x, after.center().y - size.y / 2.0);
+                p.image(*id, Rect::from_min_size(min, *size), uv, Color32::WHITE);
+            }
+            off += n;
+        }
+    }
+}
+
+/// Whether this block starts an alert whose title can be drawn above it.
+fn has_title(b: &Block) -> bool {
+    b.alert_kind().is_some() && matches!(b.kind, Kind::Paragraph | Kind::Heading(_))
+}
+
+fn alert_color(kind: markup_core::AlertKind, pal: &Palette) -> Color32 {
+    use markup_core::AlertKind::*;
+    let dark = pal.page.r() < 128;
+    let c = Color32::from_rgb;
+    match (kind, dark) {
+        (Note, false) => c(9, 105, 218),
+        (Note, true) => c(88, 166, 255),
+        (Tip, false) => c(26, 127, 55),
+        (Tip, true) => c(63, 185, 80),
+        (Important, false) => c(130, 80, 223),
+        (Important, true) => c(171, 125, 248),
+        (Warning, false) => c(154, 103, 0),
+        (Warning, true) => c(210, 153, 34),
+        (Caution, false) => c(207, 34, 46),
+        (Caution, true) => c(248, 81, 73),
+    }
+}
+
+fn alert_icon(kind: markup_core::AlertKind) -> &'static str {
+    use markup_core::AlertKind::*;
+    match kind {
+        Note => icons::TOUR,
+        Tip => icons::TIP,
+        Important => icons::ALERT_IMPORTANT,
+        Warning => icons::ALERT_WARNING,
+        Caution => icons::ALERT_CAUTION,
+    }
+}
+
+/// The alert that a block at one level of quoting belongs to, if any.
+fn alert_for(laid: &[Laid], i: usize, level: u8) -> Option<markup_core::AlertKind> {
+    for j in (0..=i).rev() {
+        let b = &laid[j].block;
+        if b.quote < level {
+            return None;
+        }
+        if b.quote == level
+            && let Some(kind) = b.alert_kind()
+        {
+            return Some(kind);
+        }
+    }
+    None
 }
 
 impl Cell {
     fn to_display(&self, off: usize) -> usize {
         match &self.map {
-            Some(m) => m.iter().rposition(|&x| x == off).unwrap_or(off),
+            // A model offset that is hidden, such as inside an address, goes to the next shown one.
+            Some(m) => {
+                m.iter().rposition(|&x| x == off).unwrap_or_else(|| m.partition_point(|&x| x < off).min(m.len() - 1))
+            }
             None => off,
         }
     }
@@ -1090,7 +1490,8 @@ fn paint_quote(p: &egui::Painter, layout: &Layout, laid: &[Laid], i: usize, x: f
         let left = x + level as f32 * base * 1.2;
         let top = layout.origin.y + at.top;
         let r = Rect::from_min_max(pos2(left, top), pos2(left + base * 0.22, layout.origin.y + end));
-        p.rect_filled(r, 1.0, pal.line);
+        let color = alert_for(laid, i, level + 1).map_or(pal.line, |kind| alert_color(kind, pal));
+        p.rect_filled(r, 1.0, color);
     }
 }
 
@@ -1099,6 +1500,15 @@ impl Surface {
     /// Where a caret was last drawn on screen.
     pub fn caret_of(&self, pos: Pos) -> Rect {
         self.carets.get(&(pos.block, pos.off)).copied().unwrap_or(Rect::NOTHING)
+    }
+
+    /// How many pictures are drawn among text in the layouts that are kept.
+    pub fn inline_pictures(&self) -> usize {
+        self.cache.values().map(|l| l.pictures.len()).sum()
+    }
+
+    pub fn picture_loaded(&self, path: &Path) -> bool {
+        matches!(self.pictures.get(path), Some(Picture::Ready { .. }))
     }
 
     pub fn galleys(&self) -> Vec<Arc<Galley>> {

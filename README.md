@@ -55,6 +55,9 @@ Get the latest version from the [releases page](https://github.com/MAGOOSKEE/mar
 * Bulleted, numbered and task lists, with nesting
 * Tables with row, column and alignment controls
 * Quotes, code blocks, pictures and horizontal lines
+* Pages written for GitHub: pictures with an HTML width, centered blocks, alert boxes such as `> [!NOTE]`, badges and tables with pictures
+* Copy and paste with other programs, including pictures, and a right-click menu with formatting, alignment, text size and more
+* Drawings (SVG) and pictures from the web, including a row of badges, shown in the page. Web pictures wait for your agreement, as in a mail program
 * Paragraphs, headings and pictures can sit on the left, in the middle or on the right. The side is saved as a `<div align="center">` wrapper, so other Markdown viewers such as GitHub show it too
 * Markdown typed by hand turns into formatting, so `## ` makes a heading and `**bold**` makes **bold**
 
@@ -106,9 +109,19 @@ With **Install updates automatically** on, Markup downloads the new version in t
 
 Markup contacts only github.com for this, and sends nothing but a generic program name. Turn off **Check for updates automatically** to stop it.
 
+## Pictures from the web
+
+A picture on the web tells the site that has it that you opened the page, and shows it your network address. So Markup blocks them, shows their descriptions in their place, and asks with a bar above the page: load them for this document, always load from these sites, or keep them blocked. **Settings > Web pictures** can ask each time, never load them, or always load them, and lists the sites you trust.
+
+When you do load them:
+
+* Only secure addresses (`https`) are used, and nothing is sent but the address of the picture. There are no cookies and no details about you.
+* Addresses on this computer or its network are never loaded, even when a public name points there or a redirect leads there.
+* Pictures are limited in size and time. Drawings cannot read your files or load other pictures.
+
 ## Your files
 
-Markup reads a file into pieces and remembers the original text of each one. Pieces you leave alone are saved exactly as they were. Markdown that Markup does not model, such as raw HTML blocks and footnote definitions, appears as raw text and is kept as it is.
+Markup reads a file into pieces and remembers the original text of each one. Pieces you leave alone are saved exactly as they were. Markdown that Markup does not model, such as footnote definitions and HTML other than pictures and aligned paragraphs, appears as raw text and is kept as it is.
 
 Saving writes a new file and then swaps it in, so a failure never leaves you with half a document. If another program changed the file first, Markup asks before replacing it.
 

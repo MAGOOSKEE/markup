@@ -199,6 +199,255 @@ fn typed_markdown_stays_as_typed_when_autoformat_is_off() {
     assert_eq!(e.doc.blocks[1].kind, Kind::Heading(2));
 }
 
+/// The kinds of thing a project page on GitHub is made of, written the way people write them.
+const PROJECT_PAGE: &str = "<div align=\"center\">
+
+<img src=\"docs/banner.png\" width=\"820\" alt=\"The banner\">
+
+**A short line under the banner.**
+
+[![Release](https://img.shields.io/release.svg)](https://github.com/o/r/releases) ![Platforms](https://img.shields.io/p.svg)
+
+<img src=\"docs/home.png\" width=\"400\" alt=\"The home page\">
+
+</div>
+
+> [!IMPORTANT]
+> **Read this first.** The software is not included.
+
+| Library | Mappings |
+|---|---|
+| ![Games](docs/games.png) | ![Emulators](docs/emulators.png) |
+
+<p align=\"center\"><img src=\"docs/small.png\" width=\"120\" alt=\"Small\"></p>
+
+<p align=\"right\">Back to <a href=\"#top\">top</a></p>
+
+Plain text after it all.
+";
+
+#[test]
+fn a_project_page_is_modelled_and_saved_exactly() {
+    let doc = parse(PROJECT_PAGE);
+    assert!(doc.blocks.iter().all(|b| b.kind != Kind::Raw), "nothing is left as raw text");
+    let pictures: Vec<(String, Option<u32>)> = doc
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.kind {
+            Kind::Image { url, width, .. } => Some((url.clone(), *width)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pictures,
+        [
+            ("docs/banner.png".to_owned(), Some(820)),
+            ("docs/home.png".to_owned(), Some(400)),
+            ("docs/small.png".to_owned(), Some(120)),
+        ]
+    );
+    assert_eq!(
+        doc.blocks.iter().filter(|b| b.aligned() == Align::Center).count(),
+        5,
+        "the wrapper and the one line paragraph"
+    );
+    assert!(doc.blocks.iter().any(|b| matches!(b.kind, Kind::Table { .. })), "a table with pictures in its cells");
+    assert_eq!(to_markdown(&doc), PROJECT_PAGE);
+}
+
+#[test]
+fn html_pictures_are_read_and_written_with_their_width() {
+    let doc = parse("<img src=\"a b.png\" width=\"300\" alt=\"Tom &amp; &quot;Jerry&quot;\" title=\"T\">\n");
+    let Kind::Image { url, title, width } = &doc.blocks[0].kind else { panic!("a picture") };
+    assert_eq!((url.as_str(), title.as_str(), *width), ("a b.png", "T", Some(300)));
+    assert_eq!(doc.blocks[0].cells[0].text(), "Tom & \"Jerry\"");
+    // Changing the side rewrites the block, and the width and the awkward text must survive.
+    let mut e = Editor::from_markdown("<img src=\"a b.png\" width=\"300\" alt=\"Tom &amp; Jerry\">\n");
+    e.run(Command::AlignBlock(Align::Center));
+    let text = e.markdown();
+    assert!(text.contains("<img src=\"a b.png\" width=\"300\" alt=\"Tom &amp; Jerry\">"), "{text}");
+    let back = Editor::from_markdown(&text);
+    assert_eq!(back.doc.blocks[0].aligned(), Align::Center);
+    assert_eq!(back.markdown(), text);
+}
+
+#[test]
+fn html_pictures_the_editor_cannot_write_back_stay_raw() {
+    for case in [
+        "<img src=\"a.png\" width=\"50%\">\n",
+        "<img src=\"a.png\" height=\"40\">\n",
+        "<img src=\"a.png\" class=\"x\">\n",
+        "<img src=\"a.png\" src=\"b.png\">\n",
+        "<img alt=\"no source\">\n",
+        "<img src=a.png>\n",
+        "<img src=\"a.png\" width=\"0\">\n",
+        "<imgx src=\"a.png\">\n",
+    ] {
+        let doc = parse(case);
+        assert!(doc.blocks.iter().all(|b| b.kind == Kind::Raw), "{case:?} is read as {:?}", doc.blocks[0].kind);
+        assert_eq!(to_markdown(&doc), case);
+    }
+}
+
+#[test]
+fn alerts_are_read_written_and_edited() {
+    let source = "> [!WARNING]\n> **Careful.** This is a warning.\n\nAfter.\n";
+    let doc = parse(source);
+    assert_eq!(doc.blocks[0].alert_kind(), Some(AlertKind::Warning));
+    assert_eq!(doc.blocks[0].quote, 1);
+    assert_eq!(doc.blocks[1].alert_kind(), None);
+    assert_eq!(to_markdown(&doc), source);
+    // A change to the text keeps the box.
+    let mut e = Editor::from_markdown(source);
+    e.collapse(Pos::new(0, 0, 0));
+    e.insert_text("Hi ");
+    let text = e.markdown();
+    assert!(text.starts_with("> [!WARNING]\n> "), "{text}");
+    assert!(text.contains("Hi Careful."), "{text}");
+    assert_eq!(Editor::from_markdown(&text).doc.blocks[0].alert_kind(), Some(AlertKind::Warning));
+    // A new line inside it does not start a second box.
+    e.collapse(e.end_pos());
+    let end = Pos::new(0, 0, e.cell_len(0, 0));
+    e.collapse(end);
+    e.enter();
+    type_in(&mut e, "More.");
+    let text = e.markdown();
+    assert_eq!(text.matches("[!WARNING]").count(), 1, "{text}");
+    assert_eq!(Editor::from_markdown(&text).doc.blocks[1].quote, 1);
+    // Turning the quote off removes the box with it.
+    e.collapse(Pos::new(0, 0, 0));
+    e.run(Command::Quote);
+    assert!(!e.markdown().contains("[!"));
+}
+
+#[test]
+fn every_kind_of_alert_is_kept() {
+    for kind in AlertKind::ALL {
+        let source = format!("> [!{}]\n> Text here.\n", kind.marker());
+        let doc = parse(&source);
+        assert_eq!(doc.blocks[0].alert_kind(), Some(kind), "{source:?}");
+        assert_eq!(to_markdown(&doc), source);
+    }
+    // A custom title is not modelled, so it stays exactly as it was.
+    let titled = "> [!NOTE] My own title\n> Text.\n";
+    assert_eq!(to_markdown(&parse(titled)), titled);
+}
+
+#[test]
+fn pictures_alone_in_table_cells_and_headings_keep_their_structure() {
+    let table = "| a |\n| --- |\n| ![x](p.png) |\n";
+    let doc = parse(table);
+    assert!(matches!(doc.blocks[0].kind, Kind::Table { .. }), "{:?}", doc.blocks[0].kind);
+    assert_eq!(to_markdown(&doc), table);
+    let mut e = Editor::from_markdown(table);
+    e.collapse(Pos::new(0, 0, 0));
+    e.insert_text("Name");
+    assert!(e.markdown().contains("| Name"), "{}", e.markdown());
+    assert!(e.markdown().contains("![x](p.png)"));
+}
+
+#[test]
+fn centered_text_in_html_can_be_edited_and_comes_back_as_a_wrapper() {
+    let mut e = Editor::from_markdown("<p align=\"center\">Hello **there**</p>\n");
+    assert_eq!(e.doc.blocks[0].aligned(), Align::Center);
+    e.collapse(Pos::new(0, 0, 0));
+    e.insert_text("Oh, ");
+    assert_eq!(e.markdown(), "<div align=\"center\">\n\nOh, Hello **there**\n\n</div>\n");
+}
+
+#[test]
+fn a_word_pasted_with_its_spaces_keeps_them() {
+    let mut e = Editor::from_markdown(
+        "one three
+",
+    );
+    e.collapse(Pos::new(0, 0, 4));
+    e.paste("two ");
+    assert_eq!(e.doc.blocks[0].cells[0].text(), "one two three");
+    e.collapse(Pos::new(0, 0, 0));
+    e.paste("  lead");
+    assert_eq!(e.doc.blocks[0].cells[0].text(), "  leadone two three");
+    // Spaces alone are pasted as spaces, and Markdown on one line still becomes formatting.
+    let mut f = Editor::from_markdown(
+        "ab
+",
+    );
+    f.collapse(Pos::new(0, 0, 1));
+    f.paste("   ");
+    assert_eq!(f.doc.blocks[0].cells[0].text(), "a   b");
+    f.paste(" **x** ");
+    assert!(f.doc.blocks[0].cells[0].runs.iter().any(|r| r.style.bold && r.text == "x"));
+    assert_eq!(f.doc.blocks[0].cells[0].text(), "a    x b");
+}
+
+#[test]
+fn exported_pages_keep_html_pictures_alignment_and_alerts() {
+    let html = to_html(PROJECT_PAGE, "page");
+    assert!(html.contains("<img src=\"docs/banner.png\" width=\"820\" alt=\"The banner\">"), "{html}");
+    assert!(html.contains("<img src=\"docs/small.png\" width=\"120\" alt=\"Small\">"), "{html}");
+    assert!(html.contains("text-align:center") && html.contains("text-align:right"), "{html}");
+    assert!(html.contains("markdown-alert-important"), "the alert box");
+    assert!(html.contains("<img src=\"docs/games.png\" alt=\"Games\" />"), "pictures in table cells");
+    assert!(html.contains("Back to") && html.contains("Plain text after it all."), "{html}");
+    assert!(!html.contains("MARKUP-") && !html.contains("<div align"), "{html}");
+}
+
+#[test]
+fn pictures_among_text_are_read_for_their_address_and_words() {
+    let md = markup_core::parse::inline_picture;
+    let p = md("![Latest release](https://img.shields.io/x.svg?a=1&b=2)").expect("markdown picture");
+    assert_eq!(
+        (p.alt.as_str(), p.url.as_str(), p.alt_start),
+        ("Latest release", "https://img.shields.io/x.svg?a=1&b=2", Some(2))
+    );
+    assert_eq!(md("![](a.png)").expect("no words").alt, "");
+    assert_eq!(md("![t](<my pic.png> \"Title\")").expect("angle brackets").url, "my pic.png");
+    assert_eq!(md("![t](p.png \"Title\")").expect("a title").url, "p.png");
+    let h = md("<IMG SRC='https://a.example/p.png' Alt=\"Tom &amp; Jerry\" width=10>").expect("html picture");
+    assert_eq!((h.alt.as_str(), h.url.as_str()), ("Tom & Jerry", "https://a.example/p.png"));
+    assert!(
+        md("plain text").is_none() && md("![no end").is_none() && md("<imgx src='a'>").is_some_and(|p| p.url == "a")
+    );
+}
+
+#[test]
+fn a_document_lists_each_picture_from_the_web_once_and_ignores_local_ones() {
+    let doc = parse(
+        "![local](docs/a.png)\n\n![web](https://a.example/p.svg)\n\n[![badge](https://b.example/b.svg)](https://c.example) and ![again](https://a.example/p.svg) \
+         and <img src=\"//d.example/x.png\"> and ![plain](http://e.example/y.png)\n\n<img src=\"https://f.example/z.png\" width=\"50\" alt=\"z\">\n",
+    );
+    assert_eq!(
+        doc.web_pictures(),
+        [
+            "https://a.example/p.svg",
+            "https://b.example/b.svg",
+            "https://d.example/x.png",
+            "http://e.example/y.png",
+            "https://f.example/z.png"
+        ]
+    );
+}
+
+#[test]
+fn web_addresses_and_their_hosts_are_read_carefully() {
+    assert_eq!(web_address("  https://a.example/x  ").as_deref(), Some("https://a.example/x"));
+    assert_eq!(web_address("//a.example/x").as_deref(), Some("https://a.example/x"));
+    assert_eq!(web_address("HTTP://A.example/x").as_deref(), Some("HTTP://A.example/x"));
+    for not_web in ["docs/a.png", "C:\\a.png", "file:///a.png", "data:image/png;base64,AAAA", "ftp://a.example/x", ""] {
+        assert!(web_address(not_web).is_none(), "{not_web:?}");
+    }
+    let host = |u: &str| web_host(u);
+    assert_eq!(host("https://Img.Shields.io/badge/a-b").as_deref(), Some("img.shields.io"));
+    assert_eq!(host("https://a.example:8443/x").as_deref(), Some("a.example"));
+    assert_eq!(host("https://a.example.:443/x").as_deref(), Some("a.example"));
+    assert_eq!(host("https://[::1]:80/x").as_deref(), Some("::1"));
+    assert_eq!(host("https://a.example?x=1").as_deref(), Some("a.example"));
+    assert_eq!(host("https://user:pw@a.example/x"), None, "a name and password in the address");
+    assert_eq!(host("https://evil.example@good.example/x"), None);
+    assert_eq!(host("https:///x"), None);
+    assert_eq!(host("not an address"), None);
+}
+
 const CENTERED: &str = "Before
 
 <div align=\"center\">

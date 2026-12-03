@@ -17,8 +17,9 @@ against `SHA256SUMS.txt`.
 
 The repository is public, so GitHub builds on its own machines at no cost.
 
-1. Set the new version in `Cargo.toml` and update `CHANGELOG.md`. The changelog becomes the release
-   notes, so it should describe this release only.
+1. Set the new version in `Cargo.toml`. In `CHANGELOG.md`, change the heading `## Unreleased` to
+   `## Markup <label>`, where the label is the tag without its `v`. Only that section is published as
+   the release notes, and the release fails if no section has the heading.
 2. Commit, and push the commit: `git push origin main`. Every push to `main` and every pull request
    also runs the `Build` workflow, which checks formatting, lints, runs the tests and builds all
    three platforms.

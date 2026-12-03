@@ -43,10 +43,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          label="${GITHUB_REF_NAME#v}"
+          # The notes are the part of the changelog under the heading for this release.
+          awk -v heading="## Markup $label" '$0 == heading { show = 1; print; next } /^## / { show = 0 } show' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no section headed '## Markup $label'."; exit 1; }
           cd dist
           sha256sum Markup-* | tee SHA256SUMS.txt
           test "$(ls Markup-* | wc -l)" -eq 4
           gh release create "$GITHUB_REF_NAME" ./* \
             --verify-tag \
-            --title "Markup ${GITHUB_REF_NAME#v}" \
-            --notes-file ../CHANGELOG.md
+            --title "Markup $label" \
+            --notes-file ../notes.md

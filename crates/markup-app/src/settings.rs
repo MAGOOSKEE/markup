@@ -45,6 +45,37 @@ impl ThemeMode {
     }
 }
 
+/// What to do about pictures that are on the web, which tell their site that the page was opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebPictures {
+    /// Block them, and ask on each page that has some.
+    #[default]
+    Ask,
+    Never,
+    Always,
+}
+
+impl WebPictures {
+    pub const ALL: [WebPictures; 3] = [WebPictures::Ask, WebPictures::Never, WebPictures::Always];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WebPictures::Ask => "Ask me first",
+            WebPictures::Never => "Never load them",
+            WebPictures::Always => "Always load them",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            WebPictures::Ask => "Blocked until you choose to load them, for each page. Recommended.",
+            WebPictures::Never => "Shown as labels. Nothing is ever asked of a site.",
+            WebPictures::Always => "Loaded as soon as a page is opened, without asking.",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -53,6 +84,9 @@ pub struct Settings {
     pub size: f32,
     pub zoom: f32,
     pub hover_reveal: bool,
+    pub web_pictures: WebPictures,
+    /// Computers whose pictures are loaded without asking.
+    pub trusted_hosts: Vec<String>,
     /// Whether typed Markdown turns into formatting as you type.
     pub autoformat: bool,
     pub outline: bool,
@@ -83,6 +117,8 @@ impl Default for Settings {
             size: 16.0,
             zoom: 1.0,
             hover_reveal: false,
+            web_pictures: WebPictures::Ask,
+            trusted_hosts: Vec::new(),
             autoformat: true,
             outline: true,
             ai_access: false,

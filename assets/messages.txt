@@ -153,6 +153,8 @@ Please remember to save. Your hard work deserves better than a power cut.
 Press Ctrl+Shift+E to center a paragraph, a heading or a picture.
 Drop a picture onto the window to add it to your document.
 Press Ctrl+/ to see the Markdown behind the page.
+Right-click the page for copy and paste, formatting, alignment and text size.
+Copy a picture and paste it into a saved document, and Markup saves it beside the file.
 Type ## and a space at the start of a line to make a heading.
 Press Ctrl+K to turn the selected words into a link.
 Press Ctrl+Shift+V to paste text without its formatting.

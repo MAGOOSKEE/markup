@@ -12,11 +12,12 @@ pub(super) enum Page {
     Editing,
     Startup,
     Updates,
+    Web,
     Ai,
 }
 
 impl Page {
-    const ALL: [Page; 5] = [Page::Appearance, Page::Editing, Page::Startup, Page::Updates, Page::Ai];
+    const ALL: [Page; 6] = [Page::Appearance, Page::Editing, Page::Startup, Page::Updates, Page::Web, Page::Ai];
 
     fn label(self) -> &'static str {
         match self {
@@ -24,6 +25,7 @@ impl Page {
             Page::Editing => "Editing",
             Page::Startup => "Start up",
             Page::Updates => "Updates",
+            Page::Web => "Web pictures",
             Page::Ai => "AI access",
         }
     }
@@ -34,6 +36,7 @@ impl Page {
             Page::Editing => icons::EDIT,
             Page::Startup => icons::HOME,
             Page::Updates => icons::UPDATE,
+            Page::Web => icons::IMAGE,
             Page::Ai => icons::AI,
         }
     }
@@ -143,6 +146,7 @@ impl App {
                         Page::Editing => self.editing_page(ui, &pal),
                         Page::Startup => self.startup_page(ui, &pal),
                         Page::Updates => self.updates_page(ui, ctx, &pal),
+                        Page::Web => self.web_page(ui, &pal),
                         Page::Ai => self.ai_page(ui, ctx, &pal, keep, after),
                     }
                 });
@@ -156,6 +160,7 @@ impl App {
                 let kept = self.settings.clone();
                 self.settings = Settings {
                     recent: kept.recent,
+                    trusted_hosts: kept.trusted_hosts,
                     ai_access: kept.ai_access,
                     welcomed: kept.welcomed,
                     last_check: kept.last_check,

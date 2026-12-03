@@ -173,6 +173,9 @@ fn blocks(list: &[&Block], bullet: char) -> String {
             counters.clear();
         }
         let quote = "> ".repeat(b.quote as usize);
+        if let Some(kind) = b.alert_kind() {
+            out.push_str(&format!("{quote}[!{}]\n", kind.marker()));
+        }
         for (n, line) in body(b).split('\n').enumerate() {
             if n > 0 {
                 out.push('\n');
@@ -211,7 +214,10 @@ fn body(b: &Block) -> String {
         }
         Kind::Rule => "---".to_owned(),
         Kind::Raw => b.cells[0].text(),
-        Kind::Image { url, title } => image(&b.cells[0].text(), url, title),
+        Kind::Image { url, title, width } => match width {
+            Some(w) => html_picture(&b.cells[0].text(), url, title, *w),
+            None => image(&b.cells[0].text(), url, title),
+        },
         Kind::Code { lang } => {
             let text = b.cells[0].text();
             let longest = longest_run(&text, '`');
@@ -265,6 +271,16 @@ fn table(b: &Block, aligns: &[Align]) -> String {
 
 fn longest_run(text: &str, c: char) -> usize {
     text.split(|x| x != c).map(str::len).max().unwrap_or(0)
+}
+
+fn attribute(text: &str) -> String {
+    text.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;").replace('\n', " ")
+}
+
+/// A picture with a width has to be an HTML tag, since Markdown has no way to give a width.
+fn html_picture(alt: &str, url: &str, title: &str, width: u32) -> String {
+    let title = if title.is_empty() { String::new() } else { format!(" title=\"{}\"", attribute(title)) };
+    format!("<img src=\"{}\" width=\"{width}\" alt=\"{}\"{title}>", attribute(url), attribute(alt))
 }
 
 pub(crate) fn image(alt: &str, url: &str, title: &str) -> String {
@@ -419,6 +435,15 @@ fn read_inline(text: &RichText, markdown: &str, place: Place) -> Option<Vec<(cha
         [b] if matches!(b.kind, Kind::Paragraph | Kind::Heading(_)) && b.list.is_none() && b.quote == 0 => {
             Some(flatten(&b.cells[0]))
         }
+        // A picture alone in a table cell or a heading is read as a picture block. Inside the
+        // cell it is the same raw run as it would be among other text.
+        [b] if place != Place::Paragraph && b.list.is_none() && b.quote == 0 => match &b.kind {
+            Kind::Image { url, title, width: None } => {
+                let text = image(&b.cells[0].text(), url, title);
+                Some(text.chars().map(|c| (c, Style { raw: true, ..Style::default() })).collect())
+            }
+            _ => None,
+        },
         _ => None,
     }
 }

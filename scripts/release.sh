@@ -175,6 +175,11 @@ publish() {
     echo "$(sum "$asset")  $(basename "$asset")" >> "$sums"
   done
   if gh release view "$tag" > /dev/null 2>&1; then die "A release named $tag already exists on GitHub."; fi
+  # The notes are the part of the changelog under the heading for this release.
+  notes=$(mktemp)
+  awk -v heading="## Markup $label" '$0 == heading { show = 1; print; next } /^## / { show = 0 } show' CHANGELOG.md > "$notes"
+  [ -s "$notes" ] || die "CHANGELOG.md has no section headed '## Markup $label'."
+
   echo "Release $tag (Markup $label) from commit $head"
   cat "$sums"
   [ -z "$missing" ] || echo "Left out, as allowed:$missing"
@@ -183,7 +188,7 @@ publish() {
     return 0
   fi
   # shellcheck disable=SC2086
-  gh release create "$tag" $assets "$sums" --target "$head" --title "Markup $label" --notes-file CHANGELOG.md --latest
+  gh release create "$tag" $assets "$sums" --target "$head" --title "Markup $label" --notes-file "$notes" --latest
   git fetch --tags --quiet 2> /dev/null || true
   gh release view "$tag" --json url,isPrerelease,assets --jq '"Published: \(.url)", (.assets[] | "  \(.name) \(.size) bytes")'
 }

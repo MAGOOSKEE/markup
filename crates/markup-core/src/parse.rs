@@ -3,7 +3,7 @@
 use crate::doc::*;
 use crate::rich::*;
 use crate::write;
-use comrak::nodes::{AstNode, ListType, NodeValue, TableAlignment};
+use comrak::nodes::{AlertType, AstNode, ListType, NodeValue, TableAlignment};
 use comrak::{Arena, Options, parse_document};
 use std::sync::Arc;
 
@@ -184,7 +184,8 @@ fn convert(node: Node) -> Res<Vec<Block>> {
 
 fn block<'a>(node: Node<'a>, quote: u8, out: &mut Vec<Block>) -> Res<()> {
     let value = node.data.borrow().value.clone();
-    let mut push = |kind, cells| out.push(Block { kind, quote, list: None, cells, align: Align::None, origin: None });
+    let mut push =
+        |kind, cells| out.push(Block { kind, quote, list: None, cells, align: Align::None, alert: None, origin: None });
     match value {
         NodeValue::Paragraph => {
             let kids: Vec<Node> = node.children().collect();
@@ -192,7 +193,7 @@ fn block<'a>(node: Node<'a>, quote: u8, out: &mut Vec<Block>) -> Res<()> {
                 && let NodeValue::Image(link) = &only.data.borrow().value
             {
                 let alt = RichText::plain(alt_text(only)?);
-                push(Kind::Image { url: link.url.clone(), title: link.title.clone() }, vec![alt]);
+                push(Kind::Image { url: link.url.clone(), title: link.title.clone(), width: None }, vec![alt]);
                 return Ok(());
             }
             push(Kind::Paragraph, vec![inlines(node)?]);
@@ -231,10 +232,133 @@ fn block<'a>(node: Node<'a>, quote: u8, out: &mut Vec<Block>) -> Res<()> {
                 block(child, quote + 1, out)?;
             }
         }
+        NodeValue::Alert(alert) => {
+            // Only the plain form is modelled. A custom title or the fenced form stays raw.
+            if alert.title.is_some() || alert.multiline {
+                return Err(Unsupported);
+            }
+            let kind = match alert.alert_type {
+                AlertType::Note => AlertKind::Note,
+                AlertType::Tip => AlertKind::Tip,
+                AlertType::Important => AlertKind::Important,
+                AlertType::Warning => AlertKind::Warning,
+                AlertType::Caution => AlertKind::Caution,
+                _ => return Err(Unsupported),
+            };
+            let from = out.len();
+            for child in node.children() {
+                block(child, quote + 1, out)?;
+            }
+            match out.get_mut(from) {
+                Some(first) if first.quote == quote + 1 => first.alert = Some(kind),
+                _ => return Err(Unsupported),
+            }
+        }
+        NodeValue::HtmlBlock(html) => html_block(&html.literal, quote, out)?,
         NodeValue::List(_) => list(node, quote, 0, out)?,
         _ => return Err(Unsupported),
     }
     Ok(())
+}
+
+/// A picture written as an HTML tag, such as `<img src="a.png" width="400" alt="A picture">`.
+pub(crate) struct HtmlPicture {
+    pub url: String,
+    pub alt: String,
+    pub title: String,
+    pub width: Option<u32>,
+}
+
+fn unescape_attribute(text: &str) -> String {
+    text.replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// Reads one `<img>` tag and nothing else. Anything the editor could not write back, such as a
+/// percentage width or an attribute it does not know, is refused so that the tag stays as it is.
+pub(crate) fn html_picture(text: &str) -> Option<HtmlPicture> {
+    let text = text.trim();
+    let rest = text.strip_prefix("<img")?;
+    let rest = rest.strip_suffix("/>").or_else(|| rest.strip_suffix('>'))?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut picture = HtmlPicture { url: String::new(), alt: String::new(), title: String::new(), width: None };
+    let mut seen = Vec::new();
+    let mut chars = rest.trim().chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let mut name = String::new();
+        while let Some(c) = chars.next_if(|c| c.is_ascii_alphabetic() || *c == '-') {
+            name.push(c.to_ascii_lowercase());
+        }
+        if name.is_empty() {
+            return chars.peek().is_none().then_some(()).and_then(|()| (!picture.url.is_empty()).then_some(picture));
+        }
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        chars.next_if_eq(&'=')?;
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let quote = chars.next_if(|c| *c == '"' || *c == '\'')?;
+        let mut value = String::new();
+        loop {
+            match chars.next()? {
+                c if c == quote => break,
+                c => value.push(c),
+            }
+        }
+        if seen.contains(&name) {
+            return None;
+        }
+        seen.push(name.clone());
+        let value = unescape_attribute(&value);
+        match name.as_str() {
+            "src" => picture.url = value,
+            "alt" => picture.alt = value,
+            "title" => picture.title = value,
+            "width" => picture.width = Some(value.parse().ok().filter(|w| (1..=10_000).contains(w))?),
+            _ => return None,
+        }
+    }
+}
+
+/// The side and the inside of `<p align="center">...</p>`, written on one line.
+fn aligned_paragraph(text: &str) -> Option<(Align, &str)> {
+    let text = text.trim();
+    for (name, side) in [("left", Align::Left), ("center", Align::Center), ("right", Align::Right)] {
+        let open = format!("<p align=\"{name}\">");
+        if let Some(inner) = text.strip_prefix(open.as_str()).and_then(|t| t.strip_suffix("</p>")) {
+            return (!inner.contains("</p>") && !inner.contains('\n')).then_some((side, inner.trim()));
+        }
+    }
+    None
+}
+
+/// The two kinds of HTML block that mean something to the editor: a lone picture tag, and a
+/// paragraph or picture on one line with an alignment. Any other HTML stays raw.
+fn html_block(literal: &str, quote: u8, out: &mut Vec<Block>) -> Res<()> {
+    let literal = literal.trim();
+    let (align, inner) = aligned_paragraph(literal).map_or((Align::None, literal), |(side, inner)| (side, inner));
+    let mut block = if let Some(p) = html_picture(inner) {
+        Block::new(Kind::Image { url: p.url, title: p.title, width: p.width }, RichText::plain(p.alt))
+    } else if align != Align::None && !inner.is_empty() && !inner.starts_with('<') {
+        let arena = Arena::new();
+        let root = parse_document(&arena, inner, &options());
+        let mut kids = root.children();
+        let (Some(only), None) = (kids.next(), kids.next()) else { return Err(Unsupported) };
+        if !matches!(only.data.borrow().value, NodeValue::Paragraph) {
+            return Err(Unsupported);
+        }
+        Block::new(Kind::Paragraph, inlines(only)?)
+    } else {
+        return Err(Unsupported);
+    };
+    block.quote = quote;
+    block.align = align;
+    if block.can_align() || align == Align::None {
+        out.push(block);
+        Ok(())
+    } else {
+        Err(Unsupported)
+    }
 }
 
 fn list<'a>(node: Node<'a>, quote: u8, depth: u8, out: &mut Vec<Block>) -> Res<()> {
@@ -311,7 +435,7 @@ fn inline<'a>(node: Node<'a>, style: &Style, out: &mut RichText) -> Res<()> {
             out.push(&c.literal, style);
         }
         NodeValue::HtmlInline(h) => {
-            if h == "<br>" {
+            if matches!(h.to_ascii_lowercase().as_str(), "<br>" | "<br/>" | "<br />") {
                 out.push("\n", style);
             } else {
                 style.raw = true;
@@ -344,4 +468,45 @@ fn inline<'a>(node: Node<'a>, style: &Style, out: &mut RichText) -> Res<()> {
         _ => return Err(Unsupported),
     }
     Ok(())
+}
+
+/// A picture written among text, either as Markdown or as an HTML tag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlinePicture {
+    pub alt: String,
+    pub url: String,
+    /// Where the alternative text starts in the original text, when it is a part of it.
+    pub alt_start: Option<usize>,
+}
+
+/// Reads the text of a run that holds a single picture, such as `![alt](address)` or `<img src="address">`.
+pub fn inline_picture(text: &str) -> Option<InlinePicture> {
+    if let Some(rest) = text.strip_prefix("![") {
+        let end = rest.find("](")?;
+        let alt = &rest[..end];
+        let target = &rest[end + 2..];
+        let target = target.strip_suffix(')')?.trim();
+        let url = match target.strip_prefix('<') {
+            Some(inner) => inner.split('>').next()?.to_owned(),
+            None => target.split_whitespace().next().unwrap_or("").to_owned(),
+        };
+        let alt_start = (!alt.is_empty()).then_some(2);
+        return Some(InlinePicture { alt: alt.to_owned(), url, alt_start });
+    }
+    if text.len() > 4 && text[..4].eq_ignore_ascii_case("<img") {
+        let value = |name: &str| {
+            ['"', '\''].iter().find_map(|quote| {
+                let key = format!("{name}={quote}");
+                let at = text.to_ascii_lowercase().find(&key)? + key.len();
+                let rest = &text[at..];
+                Some(unescape_attribute(&rest[..rest.find(*quote)?]))
+            })
+        };
+        return Some(InlinePicture {
+            alt: value("alt").unwrap_or_default(),
+            url: value("src").unwrap_or_default(),
+            alt_start: None,
+        });
+    }
+    None
 }

@@ -588,6 +588,8 @@ impl Editor {
         }
         let n = b.cells[0].len();
         let mut tail = (*b).clone();
+        // The box of an alert belongs to the block that starts it.
+        tail.alert = None;
         tail.cells = vec![b.cells[0].slice(off..n)];
         if off == n && matches!(b.kind, Kind::Heading(_)) {
             tail.kind = Kind::Paragraph;
@@ -814,10 +816,30 @@ impl Editor {
             self.collapse(Pos::new(block, 0, off + text.chars().count()));
             return self.touch();
         }
-        let blocks = match &self.clip {
+        let mut blocks: Vec<Block> = match &self.clip {
             Some((t, b)) if *t == text => b.clone(),
             _ => parse(&text).blocks.iter().map(|b| Block { origin: None, ..(**b).clone() }).collect(),
         };
+        // Reading Markdown drops the spaces at the edges, and a word pasted with the space after
+        // it would run into the next one. A single line keeps the spaces it came with.
+        if !text.contains('\n')
+            && let [only] = &mut blocks[..]
+            && only.kind == Kind::Paragraph
+            && only.list.is_none()
+            && only.quote == 0
+        {
+            let lead: String = text.chars().take_while(|c| c.is_whitespace()).collect();
+            let trail: String = text.chars().rev().take_while(|c| c.is_whitespace()).collect();
+            let blank = text.trim().is_empty();
+            let cell = &mut only.cells[0];
+            if blank {
+                *cell = RichText::plain(text.as_str());
+            } else {
+                cell.insert(0, &lead, Style::default());
+                let end = cell.len();
+                cell.insert(end, &trail, Style::default());
+            }
+        }
         self.insert_blocks(blocks);
         self.touch();
     }
@@ -984,6 +1006,7 @@ impl Editor {
                         let e = self.edit(i);
                         e.quote = if on { 0 } else { 1 };
                         e.align = Align::None;
+                        e.alert = None;
                     }
                 }
             }
@@ -1007,7 +1030,7 @@ impl Editor {
                 self.paragraph_after(self.head.block);
             }
             Command::Image { url, alt } => {
-                let kind = Kind::Image { url, title: String::new() };
+                let kind = Kind::Image { url, title: String::new(), width: None };
                 self.insert_blocks_after(Block::new(kind, RichText::plain(alt)));
             }
             Command::Table { rows, cols } => {

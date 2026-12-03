@@ -14,8 +14,10 @@ use markup_core::{self as core, Command, Kind, Mark, Pos};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod context_menu;
 mod home;
 mod settings_view;
+mod web_bar;
 
 #[derive(Clone, PartialEq)]
 enum Next {
@@ -73,6 +75,14 @@ pub struct App {
     greeting: String,
     tip: String,
     recent: Vec<home::Recent>,
+    /// Where the right mouse button was last pressed on the page.
+    menu_at: Option<Pos>,
+    /// Pictures from the web may be loaded for this document, since it was said so.
+    web_all: bool,
+    /// The bar about pictures from the web was put away for this document.
+    web_hidden: bool,
+    /// The pictures from the web in the document, as of one revision of it.
+    web_scan: ((u64, usize, usize), Vec<String>),
     settings_page: settings_view::Page,
     surface: Surface,
     find: Find,
@@ -130,6 +140,10 @@ impl App {
             greeting: String::new(),
             tip: String::new(),
             recent: Vec::new(),
+            menu_at: None,
+            web_all: false,
+            web_hidden: false,
+            web_scan: ((u64::MAX, 0, 0), Vec::new()),
             settings_page: settings_view::Page::default(),
             surface: Surface::default(),
             find: Find::default(),
@@ -171,8 +185,12 @@ impl App {
     }
 
     fn replace(&mut self, mut s: Session) {
-        // Whatever the document is, it is what the window shows from now on.
+        // Whatever the document is, it is what the window shows from now on. What was agreed for the
+        // last one, about pictures from the web, does not carry over to it.
         self.home = false;
+        self.web_all = false;
+        self.web_hidden = false;
+        self.web_scan.0 = (u64::MAX, 0, 0);
         let mut current = lock(&self.session);
         // Keeps revisions distinct, so an AI client cannot edit a file it never read.
         s.editor.revision = current.editor.revision + 1;
@@ -516,6 +534,13 @@ impl App {
                 }
                 ui.checkbox(&mut self.settings.hover_reveal, "Reveal Markdown on hover");
                 ui.checkbox(&mut self.settings.outline, "Outline");
+                ui.menu_button("Pictures from the web", |ui| {
+                    for choice in crate::settings::WebPictures::ALL {
+                        if ui.radio_value(&mut self.settings.web_pictures, choice, choice.label()).clicked() {
+                            ui.close();
+                        }
+                    }
+                });
                 ui.menu_button("Theme", |ui| {
                     for mode in ThemeMode::ALL {
                         if ui.radio_value(&mut self.settings.theme, mode, mode.label()).clicked() {
@@ -1020,6 +1045,7 @@ impl App {
             matches: if self.find.open { &self.find.hits } else { &[] },
             folder: folder.as_deref(),
             active: self.dialog.is_none(),
+            web: Self::web_rule(&self.settings, self.web_all),
         };
         let out = self.surface.show(ui, &mut s.editor, &view);
         drop(s);
@@ -1027,13 +1053,27 @@ impl App {
             self.open_link();
         }
         if let Some(url) = out.open_url {
-            let safe = ["http://", "https://", "mailto:"].iter().any(|p| url.to_lowercase().starts_with(p));
-            if safe {
-                let _ = open::that_detached(url);
-            } else {
-                self.dialog =
-                    Some(Dialog::Message(format!("Only web and mail links can be opened. This one is: {url}")));
-            }
+            self.open_address(url);
+        }
+        if let Some(at) = out.secondary {
+            self.menu_at = Some(at);
+        }
+        if let Some(image) = out.pasted_picture {
+            self.paste_picture(&image);
+        }
+        if let Some(response) = out.response {
+            let at = self.menu_at;
+            response.context_menu(|ui| self.page_menu(ui, at));
+        }
+    }
+
+    /// Opens a web or mail address in the system's own program, and nothing else.
+    fn open_address(&mut self, url: String) {
+        let safe = ["http://", "https://", "mailto:"].iter().any(|p| url.to_lowercase().starts_with(p));
+        if safe {
+            let _ = open::that_detached(url);
+        } else {
+            self.dialog = Some(Dialog::Message(format!("Only web and mail links can be opened. This one is: {url}")));
         }
     }
 
@@ -1469,6 +1509,10 @@ impl eframe::App for App {
             if self.find.open && !self.source.open {
                 egui::Panel::top("find").frame(bar(Margin::symmetric(10, 5))).show(ui, |ui| self.find_bar(ui));
             }
+            let blocked = self.web_blocked();
+            if !blocked.is_empty() {
+                egui::Panel::top("web").frame(bar(Margin::symmetric(10, 6))).show(ui, |ui| self.web_bar(ui, &blocked));
+            }
             egui::Panel::bottom("status").frame(bar(Margin::symmetric(12, 3))).show(ui, |ui| self.status(ui));
             if self.settings.outline {
                 egui::Panel::left("outline")
@@ -1577,6 +1621,8 @@ mod tests {
             .with_size(vec2(1200.0, 800.0))
             .with_step_dt(1.0 / 60.0)
             .build_eframe(|cc| App::with_settings(&cc.egui_ctx, None, settings));
+        // Tests may fetch from a server of their own, and from nowhere else.
+        harness.state_mut().surface.use_web_policy(crate::web::Policy::local_testing());
         lock(&harness.state().session).editor = core::Editor::from_markdown(markdown);
         harness.run_steps(4);
         harness
@@ -1991,6 +2037,355 @@ mod tests {
         h.run_steps(4);
         click_on(&mut h, "See what is new");
         assert!(h.state().updater.card_open);
+    }
+
+    /// Chooses an entry of an open menu. Entries can have an icon in front of their words, and the
+    /// toolbar and the menu bar repeat some names, so the last match is the one in the popup.
+    fn click_item(h: &mut Harness<'static, App>, words: &str) {
+        let nodes: Vec<_> = h.query_all_by_label_contains(words).collect();
+        let node = nodes.last().unwrap_or_else(|| panic!("no menu entry says {words:?}"));
+        node.hover();
+        h.run_steps(30);
+        let nodes: Vec<_> = h.query_all_by_label_contains(words).collect();
+        nodes.last().expect("still there").click();
+        h.run_steps(3);
+    }
+
+    fn right_click(h: &mut Harness<'static, App>, block: usize, off: usize) {
+        let pos = at(h, block, off);
+        h.event(egui::Event::PointerMoved(pos));
+        h.run_steps(2);
+        for pressed in [true, false] {
+            let (button, modifiers) = (egui::PointerButton::Secondary, Modifiers::default());
+            h.event(egui::Event::PointerButton { pos, button, pressed, modifiers });
+            h.run_steps(2);
+        }
+        h.run_steps(30);
+    }
+
+    fn at(h: &Harness<'static, App>, block: usize, off: usize) -> egui::Pos2 {
+        h.state().surface.caret_of(Pos::new(block, 0, off)).center()
+    }
+
+    fn cell_text(h: &Harness<'static, App>, block: usize) -> String {
+        lock(&h.state().session).editor.doc.blocks[block].cells[0].text()
+    }
+
+    #[test]
+    fn cut_and_paste_events_move_text_and_a_plain_paste_drops_the_formatting() {
+        let mut h = window("hello world\n", Settings { outline: false, ..Settings::default() });
+        h.state_mut().surface.focus();
+        h.run_steps(3);
+        lock(&h.state().session).editor.select(Pos::new(0, 0, 0), Pos::new(0, 0, 6));
+        h.event(egui::Event::Cut);
+        h.run_steps(3);
+        assert_eq!(cell_text(&h, 0), "world");
+        h.event(egui::Event::Paste("hello ".into()));
+        h.run_steps(3);
+        assert_eq!(cell_text(&h, 0), "hello world");
+        // Markdown that is pasted becomes formatting, unless the paste is asked to be plain.
+        h.event(egui::Event::Paste("**bold**".into()));
+        h.run_steps(3);
+        let styled = lock(&h.state().session).editor.doc.blocks[0].cells[0].runs.iter().any(|r| r.style.bold);
+        assert!(styled, "a normal paste reads Markdown");
+        h.state_mut().surface.plain_paste = true;
+        h.event(egui::Event::Paste("**kept**".into()));
+        h.run_steps(3);
+        assert!(cell_text(&h, 0).contains("**kept**"), "{}", cell_text(&h, 0));
+        assert!(!h.state().surface.plain_paste, "asked for once only");
+    }
+
+    #[test]
+    fn the_right_click_menu_opens_on_the_page_and_keeps_a_selection_it_was_opened_in() {
+        let mut h = window("one two three\n", Settings { outline: false, ..Settings::default() });
+        lock(&h.state().session).editor.select(Pos::new(0, 0, 0), Pos::new(0, 0, 3));
+        h.run_steps(3);
+        // Pressed inside the selection: it stays, so Cut and Copy have something to work on.
+        right_click(&mut h, 0, 1);
+        h.get_by_label_contains("Paste as plain text");
+        assert!(lock(&h.state().session).editor.has_selection());
+        h.key_press(Key::Escape);
+        h.run_steps(5);
+        // Pressed outside it: the caret goes there, as in every editor.
+        right_click(&mut h, 0, 11);
+        let editor_head = lock(&h.state().session).editor.head;
+        assert_eq!(editor_head.off, 11);
+        assert!(!lock(&h.state().session).editor.has_selection());
+        h.get_by_label_contains("Select all");
+    }
+
+    #[test]
+    fn the_menu_formats_text_changes_size_and_edits_tables() {
+        let mut h = window("one two three\n", Settings { outline: false, ..Settings::default() });
+        lock(&h.state().session).editor.select(Pos::new(0, 0, 4), Pos::new(0, 0, 7));
+        h.run_steps(3);
+        right_click(&mut h, 0, 5);
+        click_item(&mut h, "Format");
+        click_item(&mut h, "Bold");
+        assert_eq!(text(&h), "one **two** three\n");
+
+        right_click(&mut h, 0, 5);
+        click_item(&mut h, "Text size");
+        click_item(&mut h, "Larger");
+        assert!((h.state().settings.zoom - 1.1).abs() < 0.001, "{}", h.state().settings.zoom);
+        right_click(&mut h, 0, 5);
+        click_item(&mut h, "Text size");
+        click_item(&mut h, "Actual size");
+        assert_eq!(h.state().settings.zoom, 1.0);
+        right_click(&mut h, 0, 5);
+        click_item(&mut h, "Text size");
+        click_item(&mut h, "20 points");
+        assert_eq!(h.state().settings.size, 20.0);
+    }
+
+    #[test]
+    fn the_menu_offers_link_actions_only_over_a_link() {
+        let mut h =
+            window("[site](https://example.com) and plain text\n", Settings { outline: false, ..Settings::default() });
+        right_click(&mut h, 0, 2);
+        h.get_by_label_contains("Open link");
+        h.get_by_label_contains("Copy link address");
+        h.get_by_label_contains("Remove link");
+        click_item(&mut h, "Remove link");
+        assert_eq!(text(&h), "site and plain text\n");
+        right_click(&mut h, 0, 12);
+        assert!(h.query_by_label_contains("Open link").is_none());
+    }
+
+    #[test]
+    fn a_picture_on_the_clipboard_is_saved_beside_the_document() {
+        let dir = std::env::temp_dir().join(format!("markup-paste-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("folder");
+        let path = dir.join("page.md");
+        std::fs::write(&path, "Some text\n").expect("document");
+        let mut h = window("", Settings { outline: false, ..Settings::default() });
+        h.state_mut().load(&path);
+        h.state_mut().surface.focus();
+        h.run_steps(3);
+        let picture = || egui::ColorImage::filled([4, 3], egui::Color32::from_rgb(200, 30, 30));
+        h.event(egui::Event::PasteImage(Arc::new(picture())));
+        h.run_steps(4);
+        h.event(egui::Event::PasteImage(Arc::new(picture())));
+        h.run_steps(4);
+        for name in ["pasted-picture-1.png", "pasted-picture-2.png"] {
+            let saved = image::open(dir.join(name)).expect(name);
+            assert_eq!((saved.width(), saved.height()), (4, 3));
+        }
+        assert!(
+            text(&h).contains("![](pasted-picture-1.png)") && text(&h).contains("![](pasted-picture-2.png)"),
+            "{}",
+            text(&h)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Without a file there is nowhere to put it, and the person is told.
+        let mut loose = window("", Settings::default());
+        loose.state_mut().surface.focus();
+        loose.run_steps(3);
+        loose.event(egui::Event::PasteImage(Arc::new(picture())));
+        loose.run_steps(4);
+        assert!(matches!(loose.state().dialog, Some(Dialog::Message(_))));
+    }
+
+    #[test]
+    fn a_project_page_with_html_pictures_alerts_and_badges_draws_and_saves_exactly() {
+        let dir = std::env::temp_dir().join(format!("markup-page-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("folder");
+        image::RgbaImage::from_pixel(80, 40, image::Rgba([20, 90, 200, 255]))
+            .save(dir.join("banner.png"))
+            .expect("picture");
+        let page = "<div align=\"center\">\n\n<img src=\"banner.png\" width=\"60\" alt=\"Banner\">\n\n[![Release](https://img.shields.io/r.svg)](https://github.com/o/r) <sub>small</sub>\n\n</div>\n\n> [!TIP]\n> A **useful** hint.\n\n| a | b |\n|---|---|\n| ![x](banner.png) | text |\n";
+        let path = dir.join("README.md");
+        std::fs::write(&path, page).expect("page");
+        let mut h = window("", Settings { outline: false, ..Settings::default() });
+        h.state_mut().load(&path);
+        h.run_steps(30);
+        {
+            let s = lock(&h.state().session);
+            let kinds: Vec<_> = s.editor.doc.blocks.iter().map(|b| b.kind.clone()).collect();
+            assert!(kinds.iter().all(|k| *k != Kind::Raw), "{kinds:?}");
+            assert!(s.editor.doc.blocks.iter().any(|b| b.alert_kind() == Some(core::AlertKind::Tip)));
+        }
+        assert!(h.state().surface.picture_loaded(&dir.join("banner.png")), "the picture beside the page is loaded");
+        assert_eq!(text(&h), page, "nothing is lost by drawing it");
+        // The badge is drawn as its label, not as its address.
+        let shown = h.state().surface.galleys().iter().map(|g| g.text().to_owned()).collect::<Vec<_>>().join("|");
+        assert!(shown.contains("Release") && !shown.contains("shields.io"), "{shown}");
+        assert!(shown.contains("small") && !shown.contains("<sub>"), "{shown}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const BADGE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="20"><rect width="90" height="20" fill="#4c1"/><text x="45" y="14" fill="#fff" font-size="11" text-anchor="middle">release</text></svg>"##;
+
+    /// A page that asks for two pictures on a server of its own, and how often that server is asked.
+    fn web_page_server() -> (String, String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use crate::web::tests::{OK_PNG, png, serve};
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let svg = "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml; charset=utf-8".to_owned();
+        let port = serve(
+            hits.clone(),
+            vec![("/badge.svg", svg, BADGE_SVG.as_bytes().to_vec()), ("/shot.png", OK_PNG.to_owned(), png())],
+        );
+        let badge = format!("http://127.0.0.1:{port}/badge.svg");
+        let shot = format!("http://127.0.0.1:{port}/shot.png");
+        let page = format!("Release: ![Release]({badge}) and text after it.\n\n![Screenshot]({shot})\n");
+        (page, badge, hits)
+    }
+
+    fn web_window(page: &str, settings: Settings) -> Harness<'static, App> {
+        let mut h = window(page, Settings { outline: false, ..settings });
+        h.state_mut().surface.use_web_policy(crate::web::Policy::local_testing());
+        h.run_steps(10);
+        h
+    }
+
+    /// Lets the pictures that were asked for arrive.
+    fn wait_for_pictures(h: &mut Harness<'static, App>, url: &str) {
+        for _ in 0..200 {
+            h.run_steps(2);
+            if h.state().surface.web_state(url) == "ready" {
+                h.run_steps(4);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let why = h.state().surface.web_failure(url);
+        panic!("the picture never arrived: {} {why:?}", h.state().surface.web_state(url));
+    }
+
+    fn requests(hits: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn pictures_from_the_web_are_blocked_and_asked_about_and_nothing_is_sent_until_allowed() {
+        let (page, badge, hits) = web_page_server();
+        let mut h = web_window(&page, Settings::default());
+        h.get_by_label_contains("2 pictures on 127.0.0.1");
+        h.get_by_label("Load pictures");
+        h.get_by_label("Always from this site");
+        assert_eq!(requests(&hits), 0, "not a single request before the person agrees");
+        assert_eq!(h.state().surface.web_state(&badge), "unknown");
+        // They are shown as labels meanwhile.
+        let shown = h.state().surface.galleys().iter().map(|g| g.text().to_owned()).collect::<Vec<_>>().join("|");
+        assert!(shown.contains("Release"), "{shown}");
+
+        click_on(&mut h, "Load pictures");
+        wait_for_pictures(&mut h, &badge);
+        assert!(requests(&hits) >= 2);
+        assert!(h.query_by_label("Load pictures").is_none(), "the bar is gone once they are loaded");
+        assert_eq!(h.state().surface.inline_pictures(), 1, "the badge sits among the text");
+        let shown = h.state().surface.galleys().iter().map(|g| g.text().to_owned()).collect::<Vec<_>>().join("|");
+        assert!(!shown.contains("Release:") || shown.contains(".."), "the gap for the picture is in the line: {shown}");
+        assert_eq!(text(&h), page, "nothing in the document changed");
+    }
+
+    #[test]
+    fn what_was_agreed_for_one_document_does_not_carry_over_to_the_next() {
+        let (page, badge, hits) = web_page_server();
+        let mut h = web_window(&page, Settings::default());
+        click_on(&mut h, "Load pictures");
+        wait_for_pictures(&mut h, &badge);
+        let before = requests(&hits);
+        h.state_mut().replace(Session::welcome());
+        lock(&h.state().session).editor.set_markdown(&page);
+        h.run_steps(10);
+        h.get_by_label("Load pictures");
+        assert_eq!(h.state().surface.web_state(&badge), "unknown", "forgotten with the document");
+        assert_eq!(requests(&hits), before);
+    }
+
+    #[test]
+    fn a_page_can_keep_its_pictures_blocked_and_the_bar_stays_away() {
+        let (page, badge, hits) = web_page_server();
+        let mut h = web_window(&page, Settings::default());
+        h.get_by_label(icons::CLOSE).click();
+        h.run_steps(6);
+        assert!(h.query_by_label("Load pictures").is_none());
+        assert_eq!((requests(&hits), h.state().surface.web_state(&badge)), (0, "unknown"));
+    }
+
+    #[test]
+    fn a_site_that_is_always_loaded_from_is_remembered_and_needs_no_asking() {
+        let (page, badge, hits) = web_page_server();
+        let mut h = web_window(&page, Settings::default());
+        click_on(&mut h, "Always from this site");
+        assert_eq!(h.state().settings.trusted_hosts, ["127.0.0.1"]);
+        wait_for_pictures(&mut h, &badge);
+        assert!(requests(&hits) >= 2);
+
+        // Another time there is nothing to ask.
+        let (page, badge, hits) = web_page_server();
+        let mut again =
+            web_window(&page, Settings { trusted_hosts: vec!["127.0.0.1".to_owned()], ..Settings::default() });
+        assert!(again.query_by_label("Load pictures").is_none(), "no bar for a site that is trusted");
+        wait_for_pictures(&mut again, &badge);
+        assert!(requests(&hits) >= 2, "and the pictures were asked for without anyone clicking");
+    }
+
+    #[test]
+    fn never_means_never_and_always_means_without_a_bar() {
+        let (page, badge, hits) = web_page_server();
+        let mut never =
+            web_window(&page, Settings { web_pictures: crate::settings::WebPictures::Never, ..Settings::default() });
+        never.run_steps(30);
+        assert!(never.query_by_label("Load pictures").is_none(), "no bar either, since there is nothing to decide");
+        assert_eq!((requests(&hits), never.state().surface.web_state(&badge)), (0, "unknown"));
+
+        let (page, badge, hits) = web_page_server();
+        let mut always =
+            web_window(&page, Settings { web_pictures: crate::settings::WebPictures::Always, ..Settings::default() });
+        assert!(always.query_by_label("Load pictures").is_none());
+        wait_for_pictures(&mut always, &badge);
+        assert!(requests(&hits) >= 2);
+    }
+
+    #[test]
+    fn the_settings_choose_what_happens_and_list_the_sites_that_are_trusted() {
+        let mut h = window("", Settings::default());
+        h.state_mut().settings.trusted_hosts = vec!["img.shields.io".to_owned(), "github.com".to_owned()];
+        h.state_mut().dialog = Some(Dialog::Settings);
+        h.run_steps(4);
+        click_page(&mut h, "Web pictures");
+        h.get_by_label("img.shields.io");
+        click_radio(&mut h, "Never load them");
+        assert_eq!(h.state().settings.web_pictures, crate::settings::WebPictures::Never);
+        click_radio(&mut h, "Always load them");
+        assert_eq!(h.state().settings.web_pictures, crate::settings::WebPictures::Always);
+        click_radio(&mut h, "Ask me first");
+        assert_eq!(h.state().settings.web_pictures, crate::settings::WebPictures::Ask);
+        let remove = h.query_all_by_label("Remove").next().expect("a Remove button");
+        remove.hover();
+        h.run_steps(30);
+        h.query_all_by_label("Remove").next().expect("still there").click();
+        h.run_steps(3);
+        assert_eq!(h.state().settings.trusted_hosts, ["github.com"]);
+        // Restoring the defaults keeps the list, since it is a record of choices, not a setting.
+        click_on(&mut h, "Restore defaults");
+        assert_eq!(h.state().settings.trusted_hosts, ["github.com"]);
+    }
+
+    fn click_radio(h: &mut Harness<'static, App>, name: &str) {
+        h.get_by_role_and_label(egui::Role::RadioButton, name).hover();
+        h.run_steps(30);
+        h.get_by_role_and_label(egui::Role::RadioButton, name).click();
+        h.run_steps(3);
+    }
+
+    #[test]
+    fn drawings_on_this_computer_are_shown_too() {
+        let dir = std::env::temp_dir().join(format!("markup-svg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("folder");
+        std::fs::write(dir.join("badge.svg"), BADGE_SVG).expect("drawing");
+        let path = dir.join("page.md");
+        std::fs::write(&path, "![A drawing](badge.svg)\n\nInline ![too](badge.svg) here.\n").expect("page");
+        let mut h = window("", Settings { outline: false, ..Settings::default() });
+        h.state_mut().load(&path);
+        h.run_steps(20);
+        assert!(h.state().surface.picture_loaded(&dir.join("badge.svg")));
+        assert_eq!(h.state().surface.inline_pictures(), 1);
+        assert!(h.query_by_label("Load pictures").is_none(), "nothing on the web, so nothing to ask");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
