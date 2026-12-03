@@ -1,4 +1,6 @@
-## Unreleased
+## Markup 0.1.1a
+
+The second release of Markup. Markup 0.1.0a offers it as an update. Downloads are named with the program version, 0.1.1.
 
 ### Highlights
 
@@ -14,8 +16,20 @@
 * Pictures in a table cell are sized to their column, so a table of screenshots fits the page
 * Selecting text with the mouse brings up a small toolbar over it, as in Word, with the text style, bold, italic, strikethrough, code, link, lists, quote and alignment. The right-click menu still has everything
 
+### Downloads
+
+| Platform | File |
+| :-- | :-- |
+| macOS 11 or later, Intel and Apple silicon | `Markup-0.1.1-macos-universal.dmg` |
+| Windows 10 or later, 64-bit, installer | `Markup-0.1.1-windows-x86_64-setup.exe` |
+| Windows 10 or later, 64-bit, no install | `Markup-0.1.1-windows-x86_64.zip` |
+| Linux, 64-bit | `Markup-0.1.1-linux-x86_64.AppImage` |
+
+`SHA256SUMS.txt` lists a checksum for each file.
+
 ### Known limits
 
+* Releases are not signed by Apple or Microsoft, so the first launch shows a warning
 * Pictures from the web load only after you agree, only over a secure address, and never from this computer or its network. Until then they are shown as labels
 * HTML other than pictures and aligned paragraphs, such as `<details>`, is still shown and edited as raw text
 
